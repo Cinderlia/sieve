@@ -255,7 +255,7 @@ void prefork_cgi_setup(){
     setenv("REQUEST_URI", "SCRIPT",1);
     login_cookie = getenv("LOGIN_COOKIE");
 
-    char* preset_cookie = (char *) malloc(MAX_CMDLINE_LEN);
+    preset_cookie = (char *) malloc(MAX_CMDLINE_LEN);
     memset(preset_cookie, 0, MAX_CMDLINE_LEN);
 
     if (login_cookie){
