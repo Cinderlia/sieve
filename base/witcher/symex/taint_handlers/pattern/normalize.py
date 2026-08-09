@@ -16,6 +16,8 @@ ALLOWED_TAINT_TYPES = {
     "AST_METHOD_CALL",
     "AST_STATIC_CALL",
     "AST_CALL",
+    "AST_CONST",
+    "AST_NAME",
 }
 
 
@@ -113,6 +115,21 @@ def node_to_taint(
             if this_call_seq is not None:
                 out["_this_call_seq"] = int(this_call_seq)
             return out
+    if tt in ("AST_CONST", "AST_NAME"):
+        src = ""
+        nx = nodes.get(node_i) or {}
+        src = (nx.get("code") or nx.get("name") or "").strip()
+        if not src:
+            for child in sorted_children(node_i, nodes, children_of):
+                cx = nodes.get(child) or {}
+                ct = (cx.get("type") or "").strip()
+                if cx.get("labels") == "string" or ct == "string":
+                    src = (cx.get("code") or cx.get("name") or "").strip()
+                    if src:
+                        break
+        if not src:
+            return None
+        return {"id": node_i, "seq": seq_i, "type": tt, "name": src}
     src = (_node_source_str_with_this(node_i, tt, nodes, children_of, this_obj=this_obj) or "").strip()
     if not src and tt in ("AST_VAR", "AST_PROP", "AST_DIM", "AST_METHOD_CALL", "AST_CALL", "AST_STATIC_CALL"):
         return None

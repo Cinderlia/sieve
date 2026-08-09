@@ -23,7 +23,7 @@ import signal
 import threading
 import traceback
 from typing import Any, Dict, List, Optional, Set, Tuple
-from common.app_config import load_app_config, load_symbolic_seed_kind_flags
+from common.app_config import load_app_config, load_symbolic_seed_kind_flags, load_symex_app_config
 from common.logger import Logger
 from utils.extractors.if_extract import (
     norm_trace_path,
@@ -55,6 +55,8 @@ from llm_utils.symbolic_runner import (
     write_symbolic_solution_outputs,
 )
 from shared_mem.providers import build_analyze_context_provider
+from branch_selector.core.config import load_config
+from taint_handlers.handlers.call import ast_method_call
 
 
 def _heartbeat_ts() -> str:
@@ -106,6 +108,28 @@ def _append_stage_debug(run_dir: str, event: str, **fields) -> None:
     for k, v in (fields or {}).items():
         payload[str(k)] = v
     _append_json_line(os.path.join(os.path.abspath(run_dir), "logs", "stage_debug.ndjson"), payload)
+
+
+def _write_slice_debug_status(run_dir: str, **fields) -> str:
+    path = os.path.join(os.path.abspath(run_dir), "logs", "slice_debug.json")
+    prev = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            prev = obj
+    except Exception:
+        prev = {}
+    payload = dict(prev)
+    payload.update({
+        "ts": _heartbeat_ts(),
+        "pid": int(os.getpid()),
+        "ppid": int(os.getppid()),
+    })
+    for k, v in (fields or {}).items():
+        payload[str(k)] = v
+    _atomic_write_json(path, payload)
+    return path
 
 
 def _deep_copy_jsonish(value: Any) -> Any:
@@ -2936,10 +2960,224 @@ def _extract_if_condition_expr(code_line: str) -> str:
         return ''
     return (s[open_i + 1 : close_i] or '').strip()
 
+def _build_pattern_fallback_if_taints(st, seq: int):
+    out = []
+    seen = set()
+    for item in (st.get('result') or []):
+        if not isinstance(item, dict):
+            continue
+        tt = (item.get('type') or '').strip()
+        if tt not in ('AST_VAR', 'AST_PROP', 'AST_DIM', 'AST_METHOD_CALL', 'AST_CALL', 'AST_STATIC_CALL', 'AST_PARAM'):
+            continue
+        cur = dict(item)
+        cur['seq'] = int(seq)
+        key = (cur.get('type'), cur.get('name'), cur.get('id'))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cur)
+    return out
+
+
+def _build_condition_text_fallback_taints(st, seq: int):
+    code = str((st or {}).get('code') or '')
+    cond = _extract_if_condition_expr(code)
+    if not cond:
+        s = code.strip()
+        m = re.search(r'(^|[^A-Za-z0-9_])switch\s*\(', s)
+        if m:
+            open_i = s.find('(', m.end() - 1)
+            if open_i >= 0:
+                depth = 0
+                close_i = -1
+                for i in range(open_i, len(s)):
+                    ch = s[i]
+                    if ch == '(':
+                        depth += 1
+                    elif ch == ')':
+                        depth -= 1
+                        if depth == 0:
+                            close_i = i
+                            break
+                if close_i > open_i:
+                    cond = (s[open_i + 1 : close_i] or '').strip()
+    if not cond:
+        return []
+    return [{
+        'id': int(seq),
+        'seq': int(seq),
+        'type': 'COND_EXPR',
+        'name': cond,
+        'code': cond,
+    }]
+
+
+def _extract_decl_param_names(decl_code: str) -> List[str]:
+    s = str(decl_code or '').strip()
+    if not s:
+        return []
+    m = re.search(r'\((.*)\)', s)
+    if not m:
+        return []
+    body = (m.group(1) or '').strip()
+    if not body:
+        return []
+    out = []
+    for part in body.split(','):
+        p = (part or '').strip()
+        if not p:
+            continue
+        mv = re.search(r'\$([A-Za-z_][A-Za-z0-9_]*)', p)
+        if mv:
+            out.append((mv.group(1) or '').strip())
+    return out
+
+
+def _expand_param_initial_taints(initial: List[dict], ctx: dict) -> List[dict]:
+    if not isinstance(initial, list) or not initial or not isinstance(ctx, dict):
+        return list(initial or [])
+    nodes = ctx.get('nodes') or {}
+    expanded = []
+    seen = set()
+    for t in initial:
+        if not isinstance(t, dict):
+            continue
+        key = (t.get('id'), t.get('seq'), t.get('type'), t.get('name'))
+        if key not in seen:
+            seen.add(key)
+            expanded.append(t)
+        if (t.get('type') or '').strip() != 'AST_VAR':
+            continue
+        tid = t.get('id')
+        funcid = None
+        try:
+            funcid = int((nodes.get(int(tid)) or {}).get('funcid')) if tid is not None else None
+        except Exception:
+            funcid = None
+        if funcid is None:
+            continue
+        decl_loc = None
+        try:
+            from taint_handlers.handlers.expr.ast_var import _func_decl_loc
+            decl_loc = _func_decl_loc(int(funcid), ctx)
+        except Exception:
+            decl_loc = None
+        if not decl_loc:
+            continue
+        recs = ctx.get('trace_index_records') or []
+        decl_code = ''
+        for rec in recs:
+            p = (rec.get('path') or '').strip()
+            ln = rec.get('line')
+            try:
+                loc = f"{p}:{int(ln)}" if p and ln is not None else ''
+            except Exception:
+                loc = ''
+            if loc == decl_loc:
+                decl_code = str(rec.get('code') or '')
+                break
+        param_names = _extract_decl_param_names(decl_code)
+        cur_name = str(t.get('name') or '').strip().lstrip('$')
+        if not cur_name or cur_name not in param_names:
+            continue
+        call_info = None
+        seq_i = t.get('seq')
+        try:
+            if seq_i is not None:
+                seq_i = int(seq_i)
+        except Exception:
+            seq_i = None
+        rec = None
+        if seq_i is not None:
+            seq_to_idx = ctx.get('trace_seq_to_index') or {}
+            idx = seq_to_idx.get(int(seq_i))
+            recs2 = ctx.get('trace_index_records') or []
+            if isinstance(idx, int) and 0 <= idx < len(recs2):
+                rec = recs2[idx] or None
+        call_seq = None
+        if isinstance(rec, dict):
+            try:
+                func_name = (rec.get('func') or '').strip()
+            except Exception:
+                func_name = ''
+            if func_name:
+                calls_edges_union = ctx.get('calls_edges_union') or {}
+                funcid_to_call_ids = ctx.get('_llm_funcid_to_call_ids')
+                if funcid_to_call_ids is None:
+                    try:
+                        from utils.cpg_utils.graph_mapping import build_funcid_to_call_ids
+                        funcid_to_call_ids = build_funcid_to_call_ids(calls_edges_union)
+                        ctx['_llm_funcid_to_call_ids'] = funcid_to_call_ids
+                    except Exception:
+                        funcid_to_call_ids = {}
+                call_ids = (funcid_to_call_ids or {}).get(int(funcid)) or set()
+                seq_to_idx = ctx.get('trace_seq_to_index') or {}
+                start_idx = seq_to_idx.get(int(seq_i)) if seq_i is not None else None
+                if isinstance(start_idx, int) and start_idx > 0:
+                    try:
+                        from utils.cpg_utils.graph_mapping import find_nearest_callsite_record
+                        hit = find_nearest_callsite_record(set(call_ids), ctx.get('trace_index_records') or [], start_idx - 1)
+                    except Exception:
+                        hit = None
+                    if hit:
+                        call_index, call_id, _ = hit
+                        try:
+                            rec_call = (ctx.get('trace_index_records') or [])[int(call_index)] or {}
+                            seqs = rec_call.get('seqs') or []
+                            if seqs:
+                                call_seq = int(min(int(x) for x in seqs))
+                        except Exception:
+                            call_seq = None
+                        try:
+                            call_info = ast_method_call.build_call_param_arg_info(call_id, call_seq, funcid, ctx)
+                        except Exception:
+                            call_info = None
+        if not isinstance(call_info, dict):
+            continue
+        repl, _ = ast_method_call.convert_param_taint_to_call_arg_taint({'type': 'AST_VAR', 'name': cur_name}, call_info)
+        if not isinstance(repl, dict):
+            continue
+        repl['_param_bridge_from'] = {'id': t.get('id'), 'seq': t.get('seq'), 'type': t.get('type'), 'name': t.get('name')}
+        key2 = (repl.get('id'), repl.get('seq'), repl.get('type'), repl.get('name'))
+        if key2 in seen:
+            continue
+        seen.add(key2)
+        expanded.append(repl)
+    return expanded
+
+
 def build_if_initial_taint(st, nodes, children_of, parent_of, trace_index_path: str, scope_root: str, windows_root: str):
-    return build_initial_taints(st, nodes, children_of, parent_of)
+    taints = build_initial_taints(st, nodes, children_of, parent_of)
+    seq = st.get('seq')
+    try:
+        seq_i = int(seq) if seq is not None else None
+    except Exception:
+        seq_i = None
+    if taints:
+        return taints
+    if seq_i is None:
+        return []
+    taints = _build_pattern_fallback_if_taints(st, seq_i)
+    if taints:
+        return taints
+    return _build_condition_text_fallback_taints(st, seq_i)
 
 def handle_if_taint(t, ctx):
+    if isinstance(ctx, dict):
+        rs = ctx.get('result_set')
+        if rs is None:
+            rs = []
+            ctx['result_set'] = rs
+        loc = None
+        if isinstance(t, dict):
+            loc = t.get('loc')
+            if not loc:
+                p = t.get('path')
+                ln = t.get('line')
+                if p and ln is not None:
+                    loc = f"{p}:{ln}"
+        if loc:
+            rs.append({'loc': loc, 'seq': t.get('seq')})
     inner = t.get('_if_inner_taints') if isinstance(t, dict) else None
     inner = inner if isinstance(inner, list) else []
     results = []
@@ -3862,6 +4100,7 @@ def _run_analyze_once(
     llm_max_calls,
     llm_temperature: float,
     retry_cfg: dict,
+    slice_signal: Optional[dict] = None,
 ) -> Tuple[dict, bool]:
     test_root = cfg.test_dir
     seq_root = os.path.join(test_root, "seqs")
@@ -3871,11 +4110,33 @@ def _run_analyze_once(
     clean_llm_io_dirs(run_dir, llm_mode=llm_enabled, llm_test_mode=test_mode)
     logger = Logger(base_dir=run_dir, min_level=('DEBUG' if debug_mode else 'INFO'), name=f'analyze_if_line:{n}', also_console=True)
     seed_kind_flags = _load_symbolic_seed_kind_flags_for_cfg(cfg)
+    slice_debug_path = _write_slice_debug_status(
+        run_dir,
+        seq=int(n),
+        config_path=str(((slice_signal or {}).get('shared_cfg_path') or '')),
+        slice_signal=slice_signal if isinstance(slice_signal, dict) else {},
+        enable_llm_slice=bool(llm_enabled),
+        config_enable_llm_slice=bool(((slice_signal or {}).get('branch_cfg_enable_llm_slice'))),
+        debug_mode=bool(debug_mode),
+        prompt_mode=bool(prompt_mode),
+        test_mode=bool(test_mode),
+        opts=dict(opts or {}),
+    )
     heartbeat = AnalyzeHeartbeat(run_dir=run_dir, seq=int(n), interval_seconds=10)
     heartbeat.start()
     exit_recorder = AnalyzeExitRecorder(run_dir=run_dir, seq=int(n), heartbeat=heartbeat)
     exit_recorder.install()
     heartbeat.update("logger_ready", status="running", run_dir=run_dir, llm_enabled=bool(llm_enabled), prompt_mode=bool(prompt_mode))
+    _write_slice_debug_status(
+        run_dir,
+        seq=int(n),
+        slice_debug_path=str(slice_debug_path or ""),
+        stage="logger_ready",
+        enable_llm_slice=bool(llm_enabled),
+        debug_mode=bool(debug_mode),
+        prompt_mode=bool(prompt_mode),
+        test_mode=bool(test_mode),
+    )
     out_path = os.path.join(run_dir, f"analysis_output_{n}.json")
     def finish(obj, *, symbolic_empty: bool = False):
         heartbeat.update("writing_output", status="running", out_path=out_path, symbolic_empty=bool(symbolic_empty))
@@ -3982,6 +4243,27 @@ def _run_analyze_once(
         scope_root='/app',
         windows_root=r'D:\files\witcher\app',
     )
+    initial_taint_source = 'ast'
+    if initial:
+        if any((it or {}).get('type') == 'COND_EXPR' for it in (initial or [])):
+            initial_taint_source = 'condition_text_fallback'
+    else:
+        initial = _build_pattern_fallback_if_taints(st, int(n))
+        if initial:
+            initial_taint_source = 'pattern_fallback'
+        else:
+            initial = _build_condition_text_fallback_taints(st, int(n))
+            if initial:
+                initial_taint_source = 'condition_text_fallback'
+
+    initial = _expand_param_initial_taints(initial, {
+        'nodes': nodes,
+        'children_of': children_of,
+        'parent_of': parent_of,
+        'trace_index_records': trace_index_records,
+        'trace_seq_to_index': seq_to_index,
+        'calls_edges_union': {},
+    })
 
     ctx = {
         'input_seq': n,
@@ -3990,6 +4272,7 @@ def _run_analyze_once(
         'targets': st['targets'],
         'result': st['result'],
         'initial_taints': initial,
+        'initial_taint_source': initial_taint_source,
         'nodes': nodes,
         'children_of': children_of,
         'parent_of': parent_of,
@@ -4017,12 +4300,13 @@ def _run_analyze_once(
         logger.info(
             'initial_taints_summary',
             count=len(initial or []),
+            source=str(initial_taint_source or ''),
             types=[(t or {}).get('type') for t in (initial or [])],
             ids=[(t or {}).get('id') for t in (initial or [])],
         )
     except Exception:
         pass
-    heartbeat.update("initial_taints_ready", status="running", initial_taints=len(initial or []))
+    heartbeat.update("initial_taints_ready", status="running", initial_taints=len(initial or []), source=str(initial_taint_source or ''))
     try:
         logger.info('taint_loop_start', llm_enabled=bool(llm_enabled))
         heartbeat.update("taint_loop_running", status="running", llm_enabled=bool(llm_enabled))
@@ -4055,12 +4339,13 @@ def _run_analyze_once(
             rs2 = []
         finish({'input_seq': n, 'initial_taints': initial, 'result_set': rs2, 'error': 'analyze_failed'})
         raise SystemExit(1)
+    rs = ctx.get('result_set') or []
+    rs2 = attach_min_seq_to_result_set(rs, trace_index_records, ref_seq=n, prefer='forward')
+    rs2 = sort_dedup_result_set_by_seq(rs2)
     if llm_enabled:
-        rs2 = sort_dedup_result_set_by_seq(build_result_set_from_llm_seqs(ctx))
-    else:
-        rs = ctx.get('result_set') or []
-        rs2 = attach_min_seq_to_result_set(rs, trace_index_records, ref_seq=n, prefer='forward')
-        rs2 = sort_dedup_result_set_by_seq(rs2)
+        llm_rs = sort_dedup_result_set_by_seq(build_result_set_from_llm_seqs(ctx))
+        if llm_rs:
+            rs2 = sort_dedup_result_set_by_seq(rs2 + llm_rs)
     try:
         logger.info('result_set_built', count=len(rs2 or []), llm_enabled=bool(llm_enabled))
     except Exception:
@@ -4073,6 +4358,25 @@ def _run_analyze_once(
     }
     if llm_enabled:
         out['symbolic_prompt_seqs'] = sorted(int(x) for x in (ctx.get('symbolic_prompt_seqs') or []))
+    _write_slice_debug_status(
+        run_dir,
+        seq=int(n),
+        stage="post_taint_process",
+        enable_llm_slice=bool(llm_enabled),
+        llm_call_count=int(ctx.get('_llm_call_count') or 0),
+        initial_taint_source=str(initial_taint_source or ''),
+        initial_taint_count=len(initial or []),
+        initial_taints=initial,
+        llm_result_seq_count=len(ctx.get('llm_result_seqs') or []),
+        raw_result_set_count=len(ctx.get('result_set') or []),
+        symbolic_prompt_seq_count=len(ctx.get('symbolic_prompt_seqs') or []),
+        symbolic_prompt_seqs=sorted(int(x) for x in (ctx.get('symbolic_prompt_seqs') or [])) if ctx.get('symbolic_prompt_seqs') else [],
+        final_result_set_count=len(rs2 or []),
+        final_result_set=rs2,
+        scope_debug=ctx.get('_scope_debug') or [],
+        param_bridge_debug=ctx.get('_param_bridge_debug') or [],
+        llm_extra_prompt_locs=ctx.get('_llm_extra_prompt_locs') or [],
+    )
     symbolic_empty = False
     if prompt_mode:
         try:
@@ -4219,7 +4523,7 @@ def _run_analyze_once(
                 _append_stage_debug(run_dir, "writing_symbolic_prompt_done", seq=int(n), prompt_path=str(prompt_path or ""))
                 out['symbolic_prompt_path'] = prompt_path
                 if test_mode:
-                    raw_path, json_path = write_symbolic_response(build_symbolic_response_example(), run_dir=run_dir, seq=int(n))
+                    raw_path, json_path = write_symbolic_response(build_symbolic_response_example(), run_dir=run_dir, seq=int(n), call_index=1)
                     out['symbolic_response_path'] = raw_path
                     out['symbolic_response_json_path'] = json_path
                 logger.info('write_symbolic_prompt', prompt_path=prompt_path, llm_mode=False, test_mode=bool(test_mode))
@@ -4263,22 +4567,48 @@ def run_analyze_job(
 ) -> dict:
     args = list(argv or [])
     cfg = cfg or load_app_config(argv=args)
+    cfg_path_hint = getattr(cfg, 'config_path', None) if cfg is not None else None
+    shared_cfg = load_symex_app_config(argv=args)
+    shared_cfg_path = getattr(shared_cfg, 'config_path', None) if shared_cfg is not None else None
     opts = dict(opts or {})
+    slice_signal = {
+        'argv': list(args or []),
+        'cfg_type': type(cfg).__name__ if cfg is not None else '',
+        'cfg_path_hint': str(cfg_path_hint or ''),
+        'cfg_raw_has_enable_llm_slice': bool(isinstance(getattr(cfg, 'raw', None), dict) and ('enable_llm_slice' in (getattr(cfg, 'raw', None) or {}))),
+        'cfg_raw_enable_llm_slice': (getattr(cfg, 'raw', {}) or {}).get('enable_llm_slice') if isinstance(getattr(cfg, 'raw', None), dict) else None,
+        'shared_cfg_type': type(shared_cfg).__name__ if shared_cfg is not None else '',
+        'shared_cfg_path': str(shared_cfg_path or ''),
+        'shared_cfg_raw_has_enable_llm_slice': bool(isinstance(getattr(shared_cfg, 'raw', None), dict) and ('enable_llm_slice' in (getattr(shared_cfg, 'raw', None) or {}))),
+        'shared_cfg_raw_enable_llm_slice': (getattr(shared_cfg, 'raw', {}) or {}).get('enable_llm_slice') if isinstance(getattr(shared_cfg, 'raw', None), dict) else None,
+        'env_joerntrace_config': str(os.environ.get('JOERNTRACE_CONFIG') or ''),
+        'env_symex_shared_config_path': str(os.environ.get('SYMEX_SHARED_CONFIG_PATH') or ''),
+    }
     if "llm_mode" not in opts:
-        opts["llm_mode"] = (not bool(llm_test_mode))
+        opts["llm_mode"] = True
     cfg_flags = _parse_analyze_flags_from_config(cfg.raw if hasattr(cfg, 'raw') else {})
+    branch_cfg = load_config(shared_cfg_path)
+    slice_signal['branch_cfg_type'] = type(branch_cfg).__name__ if branch_cfg is not None else ''
+    slice_signal['branch_cfg_enable_llm_slice'] = bool(getattr(branch_cfg, 'enable_llm_slice', False))
     llm_temperature = _parse_analyze_llm_temperature_from_config(cfg.raw if hasattr(cfg, 'raw') else {})
     retry_cfg = _parse_retry_counts_from_config(cfg.raw if hasattr(cfg, 'raw') else {})
     debug_mode = bool(opts.get('debug_mode') or cfg_flags.get('debug'))
     prompt_mode = bool(opts.get('prompt_mode') or cfg_flags.get('prompt'))
     test_mode = bool(cfg_flags.get('test'))
-    llm_enabled = not bool(llm_test_mode)
+    enable_llm_slice = bool(getattr(branch_cfg, 'enable_llm_slice', False))
+    llm_enabled = bool(enable_llm_slice) and (not bool(llm_test_mode))
+    slice_signal['cfg_flags'] = dict(cfg_flags or {}) if isinstance(cfg_flags, dict) else {}
+    slice_signal['llm_test_mode_arg'] = bool(llm_test_mode)
+    slice_signal['opts_llm_mode'] = opts.get('llm_mode')
+    slice_signal['computed_enable_llm_slice'] = bool(enable_llm_slice)
+    slice_signal['computed_llm_enabled'] = bool(llm_enabled)
     llm_max_calls = opts.get('llm_max_calls')
     retry_times = int(retry_cfg.get('symbolic_prompt_retry_attempts') or 1)
     total_attempts = 1 + max(0, retry_times)
     last_obj = {}
     try:
         for attempt_idx in range(total_attempts):
+            _write_slice_debug_status(getattr(cfg, 'test_dir', os.path.join(os.getcwd(), 'test', 'seqs', f'seq_{int(seq)}')), seq=int(seq), stage='run_analyze_job_pre_run', slice_signal=slice_signal)
             last_obj, symbolic_empty = _run_analyze_once(
                 n=int(seq),
                 cfg=cfg,
@@ -4290,6 +4620,7 @@ def run_analyze_job(
                 llm_max_calls=llm_max_calls,
                 llm_temperature=float(llm_temperature),
                 retry_cfg=retry_cfg,
+                slice_signal=slice_signal,
             )
             if not symbolic_empty:
                 break

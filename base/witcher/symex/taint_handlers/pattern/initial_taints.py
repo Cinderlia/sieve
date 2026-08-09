@@ -116,6 +116,7 @@ def _collect_initial_supported_taints(roots: List[int], seq: int, nodes: dict, c
         out.extend(collect_supported_taints(int(root_id), int(seq), ctx, include_root=True))
     out = _dedup_taints(out)
     out = _filter_receiver_side_taints(out, roots, seq, nodes, children_of)
+    out = _prefer_global_like_consts(out)
     return out
 
 
@@ -161,6 +162,21 @@ def _add_root(out: List[int], seen: Set, root_id: int) -> None:
         return
     seen.add(root_i)
     out.append(root_i)
+
+
+def _prefer_global_like_consts(items: List[dict]) -> List[dict]:
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        tt = (item.get('type') or '').strip()
+        nm = (item.get('name') or '').strip()
+        if tt in ('AST_CONST', 'AST_NAME') and nm:
+            if nm.upper() == nm or '::' in nm:
+                out.append(item)
+                continue
+        out.append(item)
+    return out
 
 
 def _dedup_taints(items: List[dict]) -> List[dict]:

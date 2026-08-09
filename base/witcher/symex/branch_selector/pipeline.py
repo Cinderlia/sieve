@@ -33,7 +33,7 @@ from llm_utils.taint.taint_llm_calls import LLMCallFailure, chat_text_with_retri
 
 from branch_selector.core.buffer import PromptBuffer, estimate_tokens
 from branch_selector.core.config import load_config
-from branch_selector.core.scope_folding import ScopeSubsetFolder
+from branch_selector.core.scope_folding import ScopeSubsetFolder, section_block_signature
 from branch_selector.prompt.llm_response import extract_llm_json_text, parse_llm_response, llm_response_has_valid_json
 from branch_selector.prompt.prompt_builder import build_prompt, format_section
 from branch_selector.prompt.sql_prompt_builder import build_prompt as build_sql_prompt, format_section as format_sql_section
@@ -971,6 +971,7 @@ def _iter_if_switch_sections(
             children_of=children_of,
             top_id_to_file=top_id_to_file,
             trace_path=trace_path,
+            trace_index_path=trace_index_path,
             scope_root=scope_root,
             windows_root=windows_root,
             nearest_seq_count=nearest_seq_count,
@@ -2317,19 +2318,19 @@ async def run_pipeline(
     cmd_available_slots: asyncio.Queue = asyncio.Queue()
     for i in range(slot_count):
         available_slots.put_nowait(
-            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.buffer_token_limit), "sections": []}
+            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.buffer_token_limit), "sections": [], "section_keys": set()}
         )
     for i in range(sql_slot_count):
         sql_available_slots.put_nowait(
-            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.sql_buffer_token_limit), "sections": []}
+            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.sql_buffer_token_limit), "sections": [], "section_keys": set()}
         )
     for i in range(xss_slot_count):
         xss_available_slots.put_nowait(
-            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.xss_buffer_token_limit), "sections": []}
+            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.xss_buffer_token_limit), "sections": [], "section_keys": set()}
         )
     for i in range(cmd_slot_count):
         cmd_available_slots.put_nowait(
-            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.cmd_buffer_token_limit), "sections": []}
+            {"id": i + 1, "buffer": PromptBuffer(token_limit=cfg.cmd_buffer_token_limit), "sections": [], "section_keys": set()}
         )
     flush_index = 0
     sql_flush_index = 0
@@ -2378,6 +2379,7 @@ async def run_pipeline(
         if not clear_buffer:
             raise RuntimeError("buffer flush ended without terminal clearable state")
         slot["sections"].clear()
+        slot["section_keys"].clear()
         slot["buffer"].clear()
         await available_slots.put(slot)
 
@@ -2423,6 +2425,7 @@ async def run_pipeline(
         if not clear_buffer:
             raise RuntimeError("buffer flush ended without terminal clearable state")
         slot["sections"].clear()
+        slot["section_keys"].clear()
         slot["buffer"].clear()
         await sql_available_slots.put(slot)
 
@@ -2513,6 +2516,7 @@ async def run_pipeline(
         if not clear_buffer:
             raise RuntimeError("buffer flush ended without terminal clearable state")
         slot["sections"].clear()
+        slot["section_keys"].clear()
         slot["buffer"].clear()
         await cmd_available_slots.put(slot)
 
@@ -2576,6 +2580,23 @@ async def run_pipeline(
             sections=len(sections_to_flush),
         )
 
+    def _slot_has_same_block(slot: dict, sec: dict) -> bool:
+        sig = section_block_signature(sec)
+        if sig is None:
+            return False
+        return sig in (slot.get("section_keys") or set())
+
+    def _slot_add_section(slot: dict, sec: dict, sec_text: Optional[str] = None) -> bool:
+        if _slot_has_same_block(slot, sec):
+            return False
+        slot["sections"].append(sec)
+        sig = section_block_signature(sec)
+        if sig is not None:
+            slot.setdefault("section_keys", set()).add(sig)
+        if sec_text is not None:
+            slot["buffer"].add(sec, sec_text)
+        return True
+
     async def consumer():
         last_sig = None
         folder = ScopeSubsetFolder()
@@ -2592,7 +2613,7 @@ async def run_pipeline(
                         slot = await available_slots.get()
                         candidate_sections = list(slot["sections"]) + [sec]
                         candidate_prompt = build_prompt(sections=candidate_sections, separator="====", base_prompt=cfg.base_prompt, logger=logger)
-                    slot["sections"].append(sec)
+                    _slot_add_section(slot, sec)
                 if slot["sections"]:
                     await _dispatch_slot(slot)
                 else:
@@ -2617,7 +2638,7 @@ async def run_pipeline(
                     slot = await available_slots.get()
                     candidate_sections = list(slot["sections"]) + [sec]
                     candidate_prompt = build_prompt(sections=candidate_sections, separator="====", base_prompt=cfg.base_prompt, logger=logger)
-                slot["sections"].append(sec)
+                _slot_add_section(slot, sec)
         exit_state["if_done"] = True
         logger.info("consumer_done", kind="if")
 
@@ -2637,7 +2658,7 @@ async def run_pipeline(
                         slot = await sql_available_slots.get()
                         candidate_sections = list(slot["sections"]) + [sec]
                         candidate_prompt = build_sql_prompt(sections=candidate_sections, separator="====", base_prompt="", logger=logger)
-                    slot["sections"].append(sec)
+                    _slot_add_section(slot, sec)
                 if slot["sections"]:
                     await _dispatch_sql_slot(slot)
                 else:
@@ -2662,7 +2683,7 @@ async def run_pipeline(
                     slot = await sql_available_slots.get()
                     candidate_sections = list(slot["sections"]) + [sec]
                     candidate_prompt = build_sql_prompt(sections=candidate_sections, separator="====", base_prompt="", logger=logger)
-                slot["sections"].append(sec)
+                _slot_add_section(slot, sec)
         exit_state["sql_done"] = True
         logger.info("consumer_done", kind="sql")
 
@@ -2682,7 +2703,7 @@ async def run_pipeline(
                         slot = await xss_available_slots.get()
                         candidate_sections = list(slot["sections"]) + [sec]
                         candidate_prompt = build_xss_prompt(sections=candidate_sections, separator="====", base_prompt="", logger=logger)
-                    slot["sections"].append(sec)
+                    _slot_add_section(slot, sec)
                 if slot["sections"]:
                     await _dispatch_xss_slot(slot)
                 else:
@@ -2707,7 +2728,7 @@ async def run_pipeline(
                     slot = await xss_available_slots.get()
                     candidate_sections = list(slot["sections"]) + [sec]
                     candidate_prompt = build_xss_prompt(sections=candidate_sections, separator="====", base_prompt="", logger=logger)
-                slot["sections"].append(sec)
+                _slot_add_section(slot, sec)
         exit_state["xss_done"] = True
         logger.info("consumer_done", kind="xss")
 
@@ -2727,7 +2748,7 @@ async def run_pipeline(
                         slot = await cmd_available_slots.get()
                         candidate_sections = list(slot["sections"]) + [sec]
                         candidate_prompt = build_cmd_prompt(sections=candidate_sections, separator="====", base_prompt="", logger=logger)
-                    slot["sections"].append(sec)
+                    _slot_add_section(slot, sec)
                 if slot["sections"]:
                     await _dispatch_cmd_slot(slot)
                 else:
@@ -2750,8 +2771,7 @@ async def run_pipeline(
                 if not slot["buffer"].can_add(sec_text) and slot["sections"]:
                     await _dispatch_cmd_slot(slot)
                     slot = await cmd_available_slots.get()
-                slot["sections"].append(sec)
-                slot["buffer"].add(sec, sec_text)
+                _slot_add_section(slot, sec, sec_text)
         exit_state["cmd_done"] = True
         logger.info("consumer_done", kind="cmd")
 

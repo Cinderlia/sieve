@@ -350,6 +350,15 @@ def _maybe_schedule_llm_call_for_meta(
     ctx['_llm_call_count'] = llm_calls
     call_index = llm_calls
     meta['call_index'] = call_index
+    try:
+        within_round = int(ctx.get('_llm_round_prompt_counter') or 0) + 1
+        ctx['_llm_round_prompt_counter'] = within_round
+        meta['round_no'] = round_no
+        meta['round_prompt_index'] = within_round
+    except Exception:
+        within_round = 0
+        meta['round_no'] = round_no
+        meta['round_prompt_index'] = 0
     if lg is not None:
         lg.info(
             'llm_call',
@@ -360,22 +369,19 @@ def _maybe_schedule_llm_call_for_meta(
             block_lines=len((block or '').splitlines()),
         )
         try:
-            within_round = int(ctx.get('_llm_round_prompt_counter') or 0) + 1
-            ctx['_llm_round_prompt_counter'] = within_round
-            meta['round_no'] = round_no
-            meta['round_prompt_index'] = within_round
-            lg.write_text(
-                'llm/prompts',
-                f'round{round_no}-prompt{within_round}_seq_{tseq}_id_{tid}.txt',
+            prompt_path = lg.write_text(
+                'slice/prompts',
+                f'round{int(round_no)}-prompt{int(within_round or 0)}_seq_{tseq}_id_{tid}.txt',
                 prompt,
             )
+            lg.info('llm_prompt_archived', call_index=call_index, path=prompt_path)
         except Exception:
-            pass
+            lg.exception('llm_prompt_archive_failed', call_index=call_index, taint_type=tt, taint_name=nm)
 
     if ctx.get('llm_offline'):
         base_dir = ctx.get('test_dir') if isinstance(ctx, dict) else None
         base_dir = base_dir if base_dir else os.path.join(os.getcwd(), 'test')
-        resp_dir = os.path.join(base_dir, 'llm', 'responses')
+        resp_dir = os.path.join(base_dir, 'slice', 'responses')
         replay_txt = None
         replay_path = ''
         try:
@@ -520,10 +526,14 @@ def _fill_llm_responses_into_metas(
                 pass
             round_no = meta.get('round_no')
             within_round = meta.get('round_prompt_index')
-            if round_no is not None and within_round is not None:
-                lg.write_text('llm/responses', f'round{int(round_no)}-response{int(within_round)}_seq_{tseq}_id_{tid}.txt', resp_txt or '')
-            else:
-                lg.write_text('llm/responses', f'response_{call_index}_seq_{tseq}_id_{tid}.txt', resp_txt or '')
+            try:
+                if round_no is not None and within_round is not None:
+                    response_path = lg.write_text('slice/responses', f'round{int(round_no)}-response{int(within_round)}_seq_{tseq}_id_{tid}.txt', resp_txt or '')
+                else:
+                    response_path = lg.write_text('slice/responses', f'response_{call_index}_seq_{tseq}_id_{tid}.txt', resp_txt or '')
+                lg.info('llm_response_archived', call_index=call_index, path=response_path)
+            except Exception:
+                lg.exception('llm_response_archive_failed', call_index=call_index, tid=tid, tseq=tseq)
     return first_exc
 
 
@@ -741,6 +751,17 @@ def process_taints_llm(initial, ctx):
             scope_locs = rs_all[before:after] if after >= before else []
             extra_locs = ctx.get('_llm_extra_prompt_locs') or []
             locs = _merge_prompt_locs(scope_locs, extra_locs)
+            if lg is not None:
+                try:
+                    lg.log_json('DEBUG', 'llm_prompt_locs', {
+                        'tid': tid,
+                        'tseq': tseq,
+                        'scope_locs': list(scope_locs or []),
+                        'extra_locs': list(extra_locs or []),
+                        'merged_locs': list(locs or []),
+                    })
+                except Exception:
+                    pass
             ctx['_llm_ref_seq'] = int(tseq) if tseq is not None else None
             prefer = (ctx.get('_llm_scope_prefer') or '').strip()
             if not prefer:
@@ -843,6 +864,15 @@ def process_taints_llm(initial, ctx):
             call_param_arg_info = ctx.pop('_llm_call_param_arg_info', None) if isinstance(ctx, dict) else None
             if call_param_arg_info is not None:
                 meta['call_param_arg_info'] = call_param_arg_info
+                try:
+                    from taint_handlers.pattern.structural_locs import add_function_frame_locs
+                    add_function_frame_locs(ctx, call_param_arg_info)
+                    extra_locs2 = ctx.get('_llm_extra_prompt_locs') or []
+                    if extra_locs2:
+                        locs = _merge_prompt_locs(locs, extra_locs2)
+                        block = locs_to_seq_code_block(locs, ctx, prefer=prefer)
+                except Exception:
+                    pass
             elif lg is not None and (t.get('type') or '').strip() in ('AST_METHOD_CALL', 'AST_CALL', 'AST_STATIC_CALL'):
                 lg.debug('llm_call_param_arg_info_missing', tid=tid, tseq=tseq, taint_type=tt, taint_name=nm)
             if (t.get('type') or '').strip() == 'AST_PROP':
@@ -969,21 +999,43 @@ def process_taints_llm(initial, ctx):
                         pass
                     llm_calls = int(llm_calls) + 1
                     ctx['_llm_call_count'] = llm_calls
+                    retry_call_index = int(llm_calls)
+                    meta['call_index'] = retry_call_index
                     if lg is not None:
                         try:
-                            lg.warning('llm_json_retry_call', call_index=meta.get('call_index'), attempts_left=attempts_left)
+                            lg.warning('llm_json_retry_call', call_index=retry_call_index, attempts_left=attempts_left)
                         except Exception:
                             pass
+                    try:
+                        retry_round_no = int(meta.get('round_no') or 0)
+                        retry_within_round = int(ctx.get('_llm_round_prompt_counter') or 0) + 1
+                        ctx['_llm_round_prompt_counter'] = retry_within_round
+                        meta['round_prompt_index'] = retry_within_round
+                    except Exception:
+                        retry_round_no = int(meta.get('round_no') or 0)
+                        retry_within_round = 0
+                        meta['round_prompt_index'] = 0
+                    retry_prompt = meta.get('prompt') or ''
+                    if lg is not None:
+                        try:
+                            retry_prompt_path = lg.write_text(
+                                'slice/prompts',
+                                f'round{int(retry_round_no)}-prompt{int(retry_within_round or 0)}_seq_{meta.get("tseq")}_id_{meta.get("tid")}_retry.txt',
+                                retry_prompt,
+                            )
+                            lg.info('llm_prompt_archived', call_index=retry_call_index, path=retry_prompt_path)
+                        except Exception:
+                            lg.exception('llm_prompt_archive_failed', call_index=retry_call_index, taint_type=meta.get('tt'), taint_name=meta.get('nm'))
                     coros = [
                         chat_text_with_retries(
                             client=client,
-                            prompt=meta.get('prompt') or '',
+                            prompt=retry_prompt,
                             system=None,
                             temperature=llm_temperature,
                             logger=lg,
                             max_attempts=getattr(client, 'max_retries', 3) if client is not None else 3,
                             call_timeout_s=getattr(client, 'timeout_s', None) if client is not None else None,
-                            call_index=meta.get('call_index'),
+                            call_index=retry_call_index,
                             taint_type=meta.get('tt'),
                             taint_name=meta.get('nm'),
                             response_validator=_has_valid_llm_json,
@@ -997,6 +1049,16 @@ def process_taints_llm(initial, ctx):
                             break
                         resp_txt = str(new_txt or '')
                         meta['resp_txt'] = resp_txt
+                        if lg is not None:
+                            try:
+                                retry_response_path = lg.write_text(
+                                    'slice/responses',
+                                    f'round{int(retry_round_no)}-response{int(retry_within_round or 0)}_seq_{meta.get("tseq")}_id_{meta.get("tid")}_retry.txt',
+                                    resp_txt,
+                                )
+                                lg.info('llm_response_archived', call_index=retry_call_index, path=retry_response_path)
+                            except Exception:
+                                lg.exception('llm_response_archive_failed', call_index=retry_call_index, tid=meta.get('tid'), tseq=meta.get('tseq'))
                     except Exception:
                         break
                     attempts_left -= 1

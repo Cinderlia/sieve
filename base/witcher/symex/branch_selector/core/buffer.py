@@ -25,6 +25,16 @@ class PromptBuffer:
     def is_empty(self) -> bool:
         return len(self.items) == 0
 
+    def can_add(self, text: str) -> bool:
+        next_tokens = estimate_tokens(text)
+        if not self.items:
+            return True
+        return (self.tokens + next_tokens) <= self.token_limit
+
+    def add(self, item: Dict, text: str) -> None:
+        self.items.append(item)
+        self.tokens += estimate_tokens(text)
+
 
 class BufferPool:
     def __init__(self, *, buffer_count: int, token_limit: int):

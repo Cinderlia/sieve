@@ -917,10 +917,11 @@ def build_symbolic_response_example() -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def write_symbolic_prompt(prompt_text: str, *, run_dir: str, seq: int) -> str:
+def write_symbolic_prompt(prompt_text: str, *, run_dir: str, seq: int, call_index: int = 1) -> str:
     prompt_dir = os.path.join(run_dir, "symbolic", "prompts")
     _ensure_dir(prompt_dir)
-    path = os.path.join(prompt_dir, f"symbolic_prompt_{int(seq)}.txt")
+    suffix = "" if int(call_index) <= 1 else f"_round_{int(call_index)}"
+    path = os.path.join(prompt_dir, f"symbolic_prompt_{int(seq)}{suffix}.txt")
     _write_text(path, prompt_text)
     return path
 
@@ -930,14 +931,16 @@ def write_symbolic_response(
     *,
     run_dir: str,
     seq: int,
+    call_index: int = 1,
     db_rounds: Optional[List[Dict[str, Any]]] = None,
     solutions_override: Optional[List[dict]] = None,
     extra_payload: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     resp_dir = os.path.join(run_dir, "symbolic", "responses")
     _ensure_dir(resp_dir)
-    raw_path = os.path.join(resp_dir, f"symbolic_response_{int(seq)}.txt")
-    json_path = os.path.join(resp_dir, f"symbolic_response_{int(seq)}.json")
+    suffix = "" if int(call_index) <= 1 else f"_round_{int(call_index)}"
+    raw_path = os.path.join(resp_dir, f"symbolic_response_{int(seq)}{suffix}.txt")
+    json_path = os.path.join(resp_dir, f"symbolic_response_{int(seq)}{suffix}.json")
     raw_text = text if isinstance(text, str) else str(text or "")
     _write_text(raw_path, raw_text)
     payload: Dict[str, Any] = {"raw_response": raw_text}
@@ -1076,7 +1079,7 @@ def run_symbolic_prompt(
     logger=None,
 ) -> dict:
     _append_symbolic_stage_debug(run_dir, "run_symbolic_prompt_enter", seq=int(seq), llm_offline=bool(llm_offline), prompt_len=len(prompt_text or ""))
-    prompt_path = write_symbolic_prompt(prompt_text, run_dir=run_dir, seq=int(seq))
+    prompt_path = write_symbolic_prompt(prompt_text, run_dir=run_dir, seq=int(seq), call_index=1)
     _append_symbolic_stage_debug(run_dir, "run_symbolic_prompt_prompt_written", seq=int(seq), prompt_path=str(prompt_path or ""))
     failure_dir = os.path.join(run_dir, "symbolic", "failed_responses")
     resp_dir = os.path.join(run_dir, "symbolic", "responses")
@@ -1144,15 +1147,8 @@ def run_symbolic_prompt(
         call_index += 1
         _append_symbolic_stage_debug(run_dir, "run_symbolic_prompt_call_enter", seq=int(seq), call_index=int(call_index), db_round_count=len(db_rounds or []))
         prompt_for_call = _build_prompt_with_db_feedback(prompt_text, db_rounds)
-        prompt_path_for_call = prompt_path
+        prompt_path_for_call = write_symbolic_prompt(prompt_for_call, run_dir=run_dir, seq=int(seq), call_index=int(call_index))
         if call_index > 1:
-            prompt_path_for_call = os.path.join(
-                run_dir,
-                "symbolic",
-                "prompts",
-                f"symbolic_prompt_{int(seq)}_db_round_{int(call_index - 1)}.txt",
-            )
-            _write_text(prompt_path_for_call, prompt_for_call)
             _append_symbolic_stage_debug(run_dir, "run_symbolic_prompt_db_round_prompt_written", seq=int(seq), call_index=int(call_index), prompt_path=str(prompt_path_for_call or ""))
         try:
             _append_symbolic_stage_debug(run_dir, "run_symbolic_prompt_before_asyncio_run", seq=int(seq), call_index=int(call_index), prompt_len=len(prompt_for_call or ""))
@@ -1290,6 +1286,7 @@ def run_symbolic_prompt(
         response_text,
         run_dir=run_dir,
         seq=int(seq),
+        call_index=int(call_index),
         db_rounds=db_rounds,
         solutions_override=solutions_override,
         extra_payload=extra_payload,

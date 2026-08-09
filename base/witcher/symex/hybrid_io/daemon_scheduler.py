@@ -693,9 +693,9 @@ class HybridDaemonScheduler:
 
     def _spawn_analyze(self, parent: _ProcInfo, seq: int, mode: str) -> Optional[_ProcInfo]:
         env = dict(os.environ)
+        cfg_path = os.path.join(self.runtime_root, "config.json")
         env["JOERNTRACE_CONFIG"] = cfg_path
         env["WC_EXTERNAL_SEED_DIR"] = self._extsync_queue_dir
-        cfg_path = os.path.join(self.runtime_root, "config.json")
         args = [sys.executable, self._analyze_py, str(int(seq)), "--config", cfg_path, "--debug", "--prompt", "--llm"]
         if mode == "sql":
             args.append("--sql")

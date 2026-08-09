@@ -1,3 +1,4 @@
+import re
 from typing import List, Optional, Tuple
 
 from .llm_loop_utils import _taint_brief, _taint_scope_key
@@ -167,11 +168,79 @@ def _log_llm_variants(meta_debug: dict, parsed: dict, ctx: dict, this_obj: str) 
         pass
 
 
+def _pattern_fallback_map_from_llm_response(parsed: dict, ctx: dict, this_obj: str) -> Tuple[List, List]:
+    from taint_handlers.pattern.normalize import _norm_llm_name, record_for_seq
+    from ..core.llm_response import _rewrite_this_prefix
+
+    def _map_items(raw_items: list) -> List:
+        out = []
+        seen = set()
+        for it in raw_items or []:
+            if not isinstance(it, dict):
+                continue
+            try:
+                seq_i = int(it.get('seq'))
+            except Exception:
+                continue
+            name = (it.get('name') or '').strip()
+            tt = (it.get('type') or '').strip()
+            if not name or not tt:
+                continue
+            if this_obj:
+                name = _rewrite_this_prefix(name, this_obj) or name
+            want = _norm_llm_name(name)
+            rec = record_for_seq(seq_i, ctx)
+            line = str((rec or {}).get('code') or '')
+            if not line:
+                continue
+            matched = False
+            for text in re.findall(r'[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*(?:\s*(?:->|::)\s*[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)*(?:\s*\[[^\]]+\])?', line):
+                norm = _norm_llm_name(text.replace(' ', ''))
+                if norm != want:
+                    continue
+                key = (seq_i, tt, want)
+                if key in seen:
+                    matched = True
+                    break
+                seen.add(key)
+                out.append({'seq': seq_i, 'type': tt, 'name': text.replace(' ', '')})
+                matched = True
+                break
+            if not matched and tt in ('AST_CALL', 'AST_METHOD_CALL', 'AST_STATIC_CALL'):
+                for text in re.findall(r'[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*(?:\s*(?:->|::)\s*[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)*\s*\(', line):
+                    cand_name = (text[:-1] or '').strip().replace(' ', '')
+                    norm = _norm_llm_name(cand_name)
+                    if norm != want:
+                        continue
+                    key = (seq_i, tt, want)
+                    if key in seen:
+                        break
+                    seen.add(key)
+                    out.append({'seq': seq_i, 'type': tt, 'name': cand_name})
+                    break
+        return out
+
+    taints = _map_items(parsed.get('taints') or [])
+    intermediates = _map_items(parsed.get('intermediates') or [])
+    return taints, intermediates
+
+
 def _map_llm_response(parsed: dict, ctx: dict, this_obj: str) -> Tuple[List, List]:
     from ..core.llm_response import map_llm_taints_to_nodes
 
     mapped_taints = map_llm_taints_to_nodes(parsed.get('taints') or [], ctx, this_obj=this_obj)
     mapped_intermediates = map_llm_taints_to_nodes(parsed.get('intermediates') or [], ctx, this_obj=this_obj)
+    if mapped_taints or mapped_intermediates:
+        return mapped_taints, mapped_intermediates
+    fallback_taints, fallback_intermediates = _pattern_fallback_map_from_llm_response(parsed, ctx, this_obj)
+    mapped_taints = map_llm_taints_to_nodes(fallback_taints, ctx, this_obj=this_obj)
+    mapped_intermediates = map_llm_taints_to_nodes(fallback_intermediates, ctx, this_obj=this_obj)
+    if isinstance(ctx, dict):
+        ctx['_llm_last_parse_fallback'] = {
+            'taints': fallback_taints,
+            'intermediates': fallback_intermediates,
+            'used': bool(mapped_taints or mapped_intermediates),
+        }
     return mapped_taints, mapped_intermediates
 
 

@@ -332,6 +332,7 @@ def iter_dual_sections(
                     children_of=children_of,
                     top_id_to_file=top_id_to_file,
                     trace_path=trace_path,
+                    trace_index_path=trace_index_path,
                     scope_root=scope_root,
                     windows_root=windows_root,
                     nearest_seq_count=nearest_seq_count,

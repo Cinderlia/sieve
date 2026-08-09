@@ -194,7 +194,11 @@ def _asyncio_run(asyncio_mod, coro):
     runner = getattr(asyncio_mod, "run", None)
     if runner is not None:
         return runner(coro)
-    loop = asyncio_mod.get_event_loop()
+    try:
+        loop = asyncio_mod.get_event_loop()
+    except RuntimeError:
+        loop = asyncio_mod.new_event_loop()
+        asyncio_mod.set_event_loop(loop)
     return loop.run_until_complete(coro)
 
 
@@ -221,6 +225,14 @@ def _run_coros_limited(call_coros, *, max_concurrency: int = 6):
     return _asyncio_run(asyncio, _run())
 
 
+def _slice_archive_dir(ctx, kind: str) -> str:
+    base_dir = ctx.get('test_dir') if isinstance(ctx, dict) else None
+    base_dir = base_dir if base_dir else os.path.join(os.getcwd(), 'test')
+    out_dir = os.path.join(base_dir, 'slice', kind)
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
+
+
 def _llm_replay_path(
     ctx,
     call_index: int,
@@ -232,7 +244,7 @@ def _llm_replay_path(
 ) -> str:
     base_dir = ctx.get('test_dir') if isinstance(ctx, dict) else None
     base_dir = base_dir if base_dir else os.path.join(os.getcwd(), 'test')
-    resp_dir = os.path.join(base_dir, 'llm', 'responses')
+    resp_dir = os.path.join(base_dir, 'slice', 'responses')
     if round_no is not None and within_round is not None:
         exact = os.path.join(resp_dir, f'round{int(round_no)}-response{int(within_round)}_seq_{int(seq)}_id_{int(node_id)}.txt')
     else:

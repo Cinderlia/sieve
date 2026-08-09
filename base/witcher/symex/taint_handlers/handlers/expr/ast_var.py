@@ -147,6 +147,35 @@ def find_toplevel_stop_id(funcid, nodes):
             best_line = ln
     return best
 
+def _func_decl_loc(funcid: int, ctx: dict):
+    nodes = ctx.get('nodes') or {}
+    ensure_trace_index(ctx)
+    recs = ctx.get('trace_index_records') or []
+    try:
+        funcid_i = int(funcid)
+    except Exception:
+        return None
+    for rec in recs or []:
+        for nid in (rec.get('node_ids') or []):
+            try:
+                if int(nid) == funcid_i:
+                    p = (rec.get('path') or '').strip()
+                    ln = rec.get('line')
+                    if p and ln is not None:
+                        return f"{p}:{int(ln)}"
+            except Exception:
+                continue
+    fn = nodes.get(funcid_i) or {}
+    p = (fn.get('file_path') or fn.get('path') or '').strip()
+    ln = fn.get('lineno')
+    if p and ln is not None:
+        try:
+            return f"{p}:{int(ln)}"
+        except Exception:
+            return None
+    return None
+
+
 def _collect_scope_recs_and_locs_raw(*, start_idx: int, funcid: int, ctx: dict):
     nodes = ctx.get('nodes') or {}
     ensure_trace_index(ctx)
@@ -408,8 +437,26 @@ def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict):
             extra2 = _extend_include_scope_from_includer(start_index=int(start_idx), included_path=p0, ctx=ctx)
             if extra2:
                 locs.extend(extra2)
+    decl_loc = _func_decl_loc(int(funcid), ctx)
     locs = compress_consecutive(locs)
     locs = _filter_scope_locs(locs, ctx)
+    if decl_loc and decl_loc not in locs:
+        locs = [decl_loc] + list(locs)
+    if isinstance(ctx, dict):
+        existing_extra = list(ctx.get('_llm_extra_prompt_locs') or [])
+        extra_prompt = list(existing_extra)
+        if decl_loc and decl_loc not in extra_prompt:
+            extra_prompt.append(decl_loc)
+        ctx['_llm_extra_prompt_locs'] = extra_prompt
+        ctx.setdefault('_scope_debug', []).append({
+            'kind': 'ast_var_scope',
+            'funcid': int(funcid),
+            'decl_loc': decl_loc,
+            'locs': list(locs),
+            'extra_prompt_locs_before': existing_extra,
+            'extra_prompt_locs_after': extra_prompt,
+            'stop_info': dict(stop_info or {}),
+        })
     return scope_recs, locs, stop_info
 
 def process(taint, ctx):
@@ -534,4 +581,26 @@ def process(taint, ctx):
         dbg.setdefault('ast_var', []).append(step)
     ctx.setdefault('result_set', [])
     ctx['result_set'].extend(results)
+    try:
+        from taint_handlers.pattern.callsite_bridge import infer_call_param_arg_info_for_current
+        inferred = infer_call_param_arg_info_for_current(taint, ctx)
+        if isinstance(inferred, dict) and inferred:
+            ctx['_llm_call_param_arg_info'] = inferred
+            try:
+                ctx.setdefault('pattern_func_param_arg_info', {})[int(inferred.get('callee_id'))] = inferred
+            except Exception:
+                pass
+            try:
+                bridged, dbg2 = ast_method_call.convert_param_based_taint_to_call_arg_taint(taint, inferred)
+            except Exception:
+                bridged, dbg2 = None, None
+            ctx.setdefault('_param_bridge_debug', []).append({
+                'kind': 'ast_var_scope_param_bridge',
+                'source': {'id': taint.get('id'), 'seq': taint.get('seq'), 'type': taint.get('type'), 'name': taint.get('name')},
+                'call_param_arg_info': dict(inferred),
+                'bridged': dict(bridged) if isinstance(bridged, dict) else None,
+                'bridge_dbg': dict(dbg2) if isinstance(dbg2, dict) else None,
+            })
+    except Exception:
+        pass
     return []

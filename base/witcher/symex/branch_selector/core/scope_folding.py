@@ -2,7 +2,7 @@
 Utilities for folding adjacent prompt sections when one scope is a subset of another.
 """
 
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 
 def is_subset_scope(a_scope_seqs: Iterable[int], b_scope_seqs: Iterable[int]) -> bool:
@@ -33,6 +33,38 @@ def _ensure_int_list(xs) -> List[int]:
         except Exception:
             continue
     return out
+
+
+def section_block_signature(item: Optional[Dict]) -> Optional[Tuple[str, ...]]:
+    if not isinstance(item, dict):
+        return None
+    code = item.get("code")
+    if isinstance(code, str) and code.strip():
+        lines = []
+        for raw in code.splitlines():
+            s = (raw or "").rstrip()
+            if not s:
+                continue
+            head, sep, tail = s.partition(" ")
+            try:
+                int(head)
+            except Exception:
+                lines.append(s)
+                continue
+            if sep:
+                lines.append(tail.rstrip())
+            else:
+                lines.append("")
+        return tuple(lines) if lines else None
+    lines = item.get("lines")
+    if not isinstance(lines, list):
+        return None
+    out = []
+    for it in lines:
+        if not isinstance(it, dict):
+            continue
+        out.append(((it.get("code") or "").strip()))
+    return tuple(out) if out else None
 
 
 class ScopeSubsetFolder:

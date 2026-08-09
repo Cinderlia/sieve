@@ -31,6 +31,10 @@ The code accepts either `sieve_config.json` or `symex_config.json` and treats th
 - Purpose: Name of target application.
 - Effect: For LLM reference, can also be left blank.
 
+### `enable_llm_slice`
+- Default: `false`
+- Purpose: Enables the LLM slice subsystem.
+
 ## Optional `symbolic_db` Block
 
 This block configures database queries and database backup/restore support.

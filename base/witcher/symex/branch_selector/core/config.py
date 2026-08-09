@@ -34,6 +34,7 @@ class BranchSelectorConfig:
     if_branch_cache_skip: bool = False
     test_mode: bool = True
     analyze_llm_test_mode: bool = True
+    enable_llm_slice: bool = False
     llm_max_attempts: int = 0
     llm_temperature: float = 0.8
     nearest_seq_count: int = 3
@@ -97,8 +98,11 @@ def load_config(config_path: Optional[str] = None) -> BranchSelectorConfig:
         return _default_config()
     if not isinstance(obj, dict):
         return _default_config()
-    if isinstance(obj.get("branch_selector"), dict):
-        obj = obj.get("branch_selector") or {}
+    raw_obj = dict(obj)
+    branch_obj = obj.get("branch_selector") if isinstance(obj.get("branch_selector"), dict) else {}
+    obj = dict(raw_obj)
+    if isinstance(branch_obj, dict) and branch_obj:
+        obj.update(branch_obj)
     def _get_int(k: str, d: int) -> int:
         v = obj.get(k)
         try:
@@ -147,6 +151,7 @@ def load_config(config_path: Optional[str] = None) -> BranchSelectorConfig:
         if_branch_cache_skip=_get_bool("if_branch_cache_skip", False),
         test_mode=_get_bool("test_mode", True),
         analyze_llm_test_mode=_get_bool("analyze_llm_test_mode", True),
+        enable_llm_slice=_get_bool("enable_llm_slice", False),
         llm_max_attempts=_get_int("llm_max_attempts", 0),
         llm_temperature=_get_float("llm_temperature", 0.8),
         nearest_seq_count=_get_int("nearest_seq_count", 3),

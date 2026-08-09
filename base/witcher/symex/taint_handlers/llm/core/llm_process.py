@@ -528,27 +528,14 @@ def _fill_llm_responses_into_metas(
 
 
 def process_taints_llm(initial, ctx):
-    """
-    Taint diffusion entry kept for compatibility.
-
-    The original prompt-building and LLM-calling path has been disabled. We now
-    reuse the existing scope-building handlers, then expand taints through local
-    AST pattern matching so downstream modules can keep using the same entrypoint.
-    """
-    from taint_handlers.pattern import process_taints_by_patterns
+    """Iterative taint diffusion loop with LLM expansion (or offline replay)."""
     from . import llm_process_legacy
 
     lg = _get_logger(ctx)
     ctx.setdefault("_legacy_taint_process", llm_process_legacy.process_taints_llm)
     if lg is not None:
         try:
-            lg.info("pattern_diffusion_enabled", llm_prompt_call_disabled=True)
+            lg.info("llm_diffusion_enabled", legacy_path=True)
         except Exception:
             pass
-
-    # The previous implementation built prompt blocks with `render_llm_taint_prompt`
-    # and dispatched `chat_text_with_retries(...)` here. That LLM expansion path is
-    # intentionally disabled and replaced by `process_taints_by_patterns(...)`.
-    # Rollback path: switch the return below to
-    # `llm_process_legacy.process_taints_llm(initial, ctx)`.
-    return process_taints_by_patterns(initial, ctx)
+    return llm_process_legacy.process_taints_llm(initial, ctx)
