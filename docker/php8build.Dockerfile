@@ -53,8 +53,7 @@ RUN cd /phpsrc \
 	&& printf "\033[36m[Sieve] PHP $PHP_VER Make completed \033[0m\n"
 #
 RUN cd /phpsrc && make install \
-	&& printf "\033[36m[Sieve] PHP $PHP_VER Install completed \033[0m\n" \
-    \
+	&& printf "\033[36m[Sieve] PHP $PHP_VER Install completed \033[0m\n"
 
 
 COPY /php-trace /php-trace
@@ -65,7 +64,7 @@ RUN cd /php-trace && \
     make install
 
 # Build php-ast extension
-RUN git clone https://github.com/nikic/php-ast /php-ast && \
+RUN git clone https://github.com/nikic/php-ast.git /php-ast && \
     cd /php-ast && \
     git checkout 64ea727 && \
     phpize && \
