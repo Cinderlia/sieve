@@ -38,7 +38,8 @@ RUN apt-get install -y libxss1 bison
 
 RUN su - sv -c "source /home/sv/.virtualenvs/sieve/bin/activate && pip install protobuf termcolor "
 
-RUN su - sv -c "source /home/sv/.virtualenvs/sieve/bin/activate && pip install git+https://github.com/Cinderlia/phuzzer.git"
+COPY /path/to/phuzzer /tmp/phuzzer
+RUN su - sv -c "source /home/sv/.virtualenvs/sieve/bin/activate && pip install /tmp/phuzzer"
 
 ######### last installs, b/c don't want to wait for phuzzer stuff again.
 RUN apt-get install -y jq
@@ -118,7 +119,7 @@ COPY --from=sieve/basebuild /Widash/archbuilds/dash /crashing_dash
 #COPY --chown=sv:sv bins /bins
 
 ENV CONTAINER_NAME="sieve"
-ENV WC_TEST_VER="EXWICHR"
+ENV WC_TEST_VER="EXSIEVE"
 ENV WC_FIRST=""
 ENV WC_CORES="10"
 ENV WC_TIMEOUT="1200"
