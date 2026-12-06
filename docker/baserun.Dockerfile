@@ -15,7 +15,7 @@ ENV DEBIAN_FRONTEND noninteractive
 # already listening on the host. Keep it socket-only for this step.
 RUN mkdir -p /etc/mysql/conf.d \
  && printf '[mysqld]\nskip-networking\n' > /etc/mysql/conf.d/zz-build-only.cnf \
- && apt-get install -y software-properties-common python3-pip \
+ && apt-get install -y software-properties-common python3-pip python3-venv \
                         # other stuff
                         mysql-server \
                         # editors
@@ -37,12 +37,12 @@ RUN useradd -s /bin/bash -m sv
 RUN usermod -aG sudo sv
 RUN echo "sv ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
 
-RUN su - sv -c "source /usr/share/virtualenvwrapper/virtualenvwrapper.sh && mkvirtualenv -p `which python3` sieve"
+RUN su sv -c "python3 -m venv /home/sv/.virtualenvs/sieve && /home/sv/.virtualenvs/sieve/bin/pip install -q --upgrade 'pip<21'"
 
 ######### Install phuzzer stuff
 RUN apt-get install -y libxss1 bison
 
-RUN su - sv -c "source /home/sv/.virtualenvs/sieve/bin/activate && pip install protobuf termcolor "
+RUN su sv -c "source /home/sv/.virtualenvs/sieve/bin/activate && pip install protobuf termcolor"
 
 ######### last installs, b/c don't want to wait for phuzzer stuff again.
 RUN apt-get install -y jq
@@ -67,7 +67,7 @@ ENV NVM_DIR /home/sv/.nvm
 RUN . $NVM_DIR/nvm.sh && nvm install 16
 #RUN sudo mkdir /node_modules && sudo chown sv:sv /node_modules && sudo apt-get install -y npm
 RUN sudo apt-get install -y npm libgbm-dev
-RUN . $NVM_DIR/nvm.sh && npm install puppeteer cheerio
+RUN . $NVM_DIR/nvm.sh && npm install puppeteer@12.0.1 cheerio@1.0.0-rc.12
 
 USER root
 RUN mkdir /app && chown www-data:sv /app
@@ -108,7 +108,7 @@ COPY --chown=sv:sv witcher /witcher/
 COPY --chown=sv:sv xss_reflection /xss_reflection/
 
 RUN . $NVM_DIR/nvm.sh && cd /helpers/request_crawler && npm install
-RUN su - sv -c "source /home/sv/.virtualenvs/sieve/bin/activate &&  pip install archr ipdb ply &&  cd /helpers/phuzzer && pip install -e . &&  cd /witcher && pip install -e ."
+RUN su sv -c "source /home/sv/.virtualenvs/sieve/bin/activate &&  pip install archr ipdb ply &&  cd /helpers/phuzzer && pip install -e . &&  cd /witcher && pip install -e ."
 
 RUN sed -i 's/from typing import Optional, Union, Literal/from typing import Optional, Union/g' /home/sv/.virtualenvs/sieve/lib/python3.6/site-packages/nclib/netcat.py && \
     sed -i "s/Literal\['default'\]/str/g" /home/sv/.virtualenvs/sieve/lib/python3.6/site-packages/nclib/netcat.py
