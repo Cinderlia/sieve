@@ -79,7 +79,11 @@ def main():
 
     args = parser.parse_args()
     memdir = "/dev/shm/coverages"
-    fn_regex = re.compile(r"(\+.*?)_[1-5][0-9]+\.cc\.json")
+    # Upstream now drops coverage files into one sub-directory per app group
+    # (e.g. /dev/shm/coverages/+app+dvwa/+app+dvwa+index_<ts>_<pid>.cc.json)
+    # and appends "_<timestamp>_<pid>" to the script name. The regex strips
+    # those suffixes so different executions of the same script are merged.
+    fn_regex = re.compile(r"(\+.*?)(?:_\d+)*\.cc\.json$")
 
     execs = load_execs()
     while True:
@@ -90,7 +94,9 @@ def main():
                 continue
             base = ""
             last_script = ""
-            filelist = glob.glob(memdir + "/*.cc.json")
+            # old layout: <memdir>/*.cc.json, new layout: <memdir>/<group>/*.cc.json
+            filelist = glob.glob(os.path.join(memdir, "*.cc.json")) + \
+                glob.glob(os.path.join(memdir, "*", "*.cc.json"))
             filelist.sort()
             cur_ccjson = {}
             for fn in filelist:
@@ -132,8 +138,9 @@ def main():
                             os.remove(fn)
                 except Exception:
                     traceback.print_exc()
-            save_cc(last_script, cur_ccjson)
-            if base.strip != "" and os.path.exists(base):
+            if last_script:
+                save_cc(last_script, cur_ccjson)
+            if base.strip() != "" and os.path.exists(base):
                 os.remove(base)
 
             save_execs(execs)
@@ -151,7 +158,3 @@ def main():
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, handler)
     main()
-
-
-
-

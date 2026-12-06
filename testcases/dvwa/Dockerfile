@@ -80,10 +80,13 @@ RUN set -eux; \
     /joern/phpast2cpg nodes.csv rels.csv; \
     chown -R sv:sv /home/sv/dvwa
 
+# codecov_conversion.py merges coverages into /tmp/coverages.
+RUN mkdir -p /tmp/coverages && chown sv:sv /tmp/coverages
+
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
 WORKDIR /home/sv/dvwa
 EXPOSE 80
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["/bin/bash"]
+CMD ["sleep", "infinity"]
