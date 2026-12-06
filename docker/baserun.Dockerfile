@@ -38,9 +38,6 @@ RUN apt-get install -y libxss1 bison
 
 RUN su - sv -c "source /home/sv/.virtualenvs/sieve/bin/activate && pip install protobuf termcolor "
 
-COPY /path/to/phuzzer /tmp/phuzzer
-RUN su - sv -c "source /home/sv/.virtualenvs/sieve/bin/activate && pip install /tmp/phuzzer"
-
 ######### last installs, b/c don't want to wait for phuzzer stuff again.
 RUN apt-get install -y jq
 RUN wget https://github.com/sharkdp/bat/releases/download/v0.15.0/bat_0.15.0_amd64.deb -O /root/bat15.deb && sudo dpkg -i /root/bat15.deb

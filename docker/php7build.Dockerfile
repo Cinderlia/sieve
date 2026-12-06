@@ -47,7 +47,7 @@ RUN cd /phpsrc && make install \
 	&& printf "\033[36m[Sieve] PHP $PHP_VER Install completed \033[0m\n"
 
 
-COPY /php-trace /php-trace
+COPY --from=sieve/basebuild /php-trace /php-trace
 RUN cd /php-trace && \
     phpize && \
     ./configure --enable-opcode-tracer CFLAGS="-Dbool=int -std=gnu99" && \

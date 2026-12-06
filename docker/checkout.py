@@ -33,7 +33,6 @@ def check_origin(path: pathlib.Path, repo: str) -> None:
 
 def main():
     print("Starting checkout")
-    procs = []
     base_path = os.path.realpath(os.path.join(os.path.dirname(__file__),".."))
 
     if len(sys.argv) < 2:
@@ -51,28 +50,29 @@ def main():
 
     repos = GITHUB_REPOS[php_version]
 
+    success = True
     for rpath, repo, branch in repos:
         repos_path = pathlib.Path(os.path.join(base_path, rpath))
+        repo_url = f"https://github.com/{repo.lstrip('/')}.git"
 
         print(f'\tUpdating {repo}', flush=True)
 
+        # Clone/pull sequentially: the xdebug checkout lives inside the PHP
+        # source tree, so it must wait until the parent repository exists.
         if not repos_path.exists():
-            procs.append(subprocess.Popen(["git", "clone", "--no-single-branch", "--depth=1", "-b", branch, f"git@github.com:{repo}.git", repos_path],
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            p = subprocess.run(["git", "clone", "--no-single-branch", "--depth=1",
+                                "-b", branch, repo_url, str(repos_path)],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         else:
             check_origin(repos_path, repo)
-            procs.append(subprocess.Popen(f"git pull origin {branch}",
-                                          shell=True, cwd=repos_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            p = subprocess.run(f"git pull origin {branch}", shell=True, cwd=str(repos_path),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    success = True
-    for p in procs:
-        out, err = p.communicate()
-        rtn = p.returncode
-        if rtn != 0:
+        if p.returncode != 0:
             success = False
             print("Error with execution ")
-            print(out)
-            print(f"\033[31m{err}\033[0m")
+            print(p.stdout.decode("utf-8", "replace"))
+            print(f"\033[31m{p.stderr.decode('utf-8', 'replace')}\033[0m")
 
     assert success
 

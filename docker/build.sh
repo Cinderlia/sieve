@@ -65,8 +65,5 @@ for b in "${builds[@]}"; do
             printf "\033[31mFailed to build ${b}${btype} \033[0m\n"
             exit 191
         fi
-        if [[ "$b" == 'base' && "$btype" == 'build' ]]; then
-            docker build -t ${IMAGE_PREFIX}/build-widash-x86 -f "${DIR}/build-widash-x86.dockerfile" "${DIR}/../${b}"
-        fi
     done
 done
