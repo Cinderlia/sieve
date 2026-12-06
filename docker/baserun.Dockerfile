@@ -10,7 +10,12 @@ ENV DEBIAN_FRONTEND noninteractive
 
 # Install all APT packages
 
-RUN apt-get install -y software-properties-common python3-pip \
+# mysql-server's postinst starts mysqld in --init-file mode, which binds TCP
+# 3306 by default; this fails when the build uses --network=host and a MySQL is
+# already listening on the host. Keep it socket-only for this step.
+RUN mkdir -p /etc/mysql/conf.d \
+ && printf '[mysqld]\nskip-networking\n' > /etc/mysql/conf.d/zz-build-only.cnf \
+ && apt-get install -y software-properties-common python3-pip \
                         # other stuff
                         mysql-server \
                         # editors
@@ -18,7 +23,8 @@ RUN apt-get install -y software-properties-common python3-pip \
                         # analysis
                         afl \
                         # web
-                        apache2 apache2-dev
+                        apache2 apache2-dev \
+ && rm -f /etc/mysql/conf.d/zz-build-only.cnf
 
 RUN rm -rf /var/lib/mysql
 RUN  /usr/sbin/mysqld --initialize-insecure
