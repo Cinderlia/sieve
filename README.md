@@ -44,9 +44,6 @@ DVWA is provided as a complete example:
        -t sieve/dvwa -f testcases/dvwa/Dockerfile testcases/dvwa
    ```
 
-   If downloads from GitHub are slow, pass a proxy:
-   `--build-arg http_proxy=... --build-arg https_proxy=...`.
-
 2. Start the container and enter the working directory:
 
    ```bash

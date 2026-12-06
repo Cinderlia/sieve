@@ -57,11 +57,6 @@ $ docker run -d --name dvwa --privileged --shm-size=2g \
       -p 8088:80 sieve/dvwa
 ```
 
-Port `8088` on the host: it is used here because `8080` is taken on the build
-machine; change `8088` freely. The container publishes on all interfaces — use
-`-p 127.0.0.1:8088:80` if the service should stay private to the host.
-`--privileged` lets the entrypoint apply the kernel settings Sieve benefits
-from (it only prints a warning if it cannot).
 
 Open <http://127.0.0.1:8088/dvwa/login.php> with `admin` / `password` — the
 database is already installed, so this is enough; security level is `low`.
@@ -71,7 +66,6 @@ database is already installed, so this is enough; security level is `low`.
 ```console
 $ docker exec -it dvwa su - sv      # activates the sieve virtualenv
 $ cd /home/sv/dvwa
-$ python -m witcher --help          # see repository README for the full flow
 ```
 
 ## Notes
