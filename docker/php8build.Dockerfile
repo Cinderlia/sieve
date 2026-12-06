@@ -16,7 +16,7 @@ COPY repo /phpsrc
 COPY witcher-php-install/php-8.4-witcher.patch /phpsrc/witcher.patch
 COPY witcher-php-install/zend_witcher_trace.c witcher-php-install/zend_witcher_trace.h /phpsrc/Zend/
 
-RUN apt-get update && apt-get install -y apache2 apache2-dev libsqlite3-dev libonig-dev
+RUN apt-get update && apt-get install -y apache2 apache2-dev libsqlite3-dev libonig-dev libzip-dev libsodium-dev libfreetype6-dev libjpeg-dev
 
 RUN cd /tmp && \
     wget https://github.com/skvadrik/re2c/releases/download/2.2/re2c-2.2.tar.xz && \
@@ -39,9 +39,21 @@ RUN cd /phpsrc &&         \
 		--enable-cgi      \
 		--enable-ftp      \
 		--enable-mbstring \
-		--with-gd         \
+		--enable-gd       \
+		--with-jpeg       \
+		--with-freetype   \
 		\
 		--with-openssl      \
+		--with-zip        \
+		--with-sodium     \
+		--enable-intl     \
+		--with-xsl        \
+		--enable-bcmath   \
+		--enable-exif     \
+		--enable-pcntl    \
+		--enable-sockets  \
+		--enable-soap     \
+		--enable-opcache  \
 		--with-pdo-mysql  \
         --with-mysqli=mysqlnd \
 		--with-zlib       \

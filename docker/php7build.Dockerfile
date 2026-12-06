@@ -16,7 +16,7 @@ COPY repo /phpsrc
 COPY witcher-php-install/php-7.3.3-witcher.patch /phpsrc/witcher.patch
 COPY witcher-php-install/zend_witcher_trace.c witcher-php-install/zend_witcher_trace.h /phpsrc/Zend/
 
-RUN apt-get update && apt-get install -y apache2 apache2-dev
+RUN apt-get update && apt-get install -y apache2 apache2-dev libsodium-dev
 
 RUN cd /phpsrc && git apply ./witcher.patch && ./buildconf --force
 
@@ -31,8 +31,17 @@ RUN cd /phpsrc &&         \
 		--enable-mbstring \
 		--with-gd         \
 		\
-		--with-mysql      \
-		--with-ssl      \
+		--with-openssl    \
+		--with-curl       \
+		--with-sodium     \
+		--enable-intl     \
+		--with-xsl        \
+		--enable-bcmath   \
+		--enable-exif     \
+		--enable-pcntl    \
+		--enable-sockets  \
+		--enable-soap     \
+		--enable-opcache  \
 		--with-mysqli      \
 		--with-pdo-mysql  \
 		--with-zlib       \
