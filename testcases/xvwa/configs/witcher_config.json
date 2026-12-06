@@ -1,5 +1,5 @@
 {
-  "testname": "xvwa_slice",
+  "testname": "xvwa",
   "afl_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "wc_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "base_url": "http://127.0.0.1/xvwa",
@@ -7,8 +7,8 @@
   "appdir": "/app/xvwa",
   "symex_enabled" : true,
   "merge_seed_requests": true,
-  "ld_library_path": "/symlibs",
-  "afl_preload": "/symlibs/lib_db_fault_escalator.so",
+  "ld_library_path": "/wclibs",
+  "afl_preload": "/wclibs/lib_db_fault_escalator.so",
   "number_of_refuzzes": 1,
   "global_timeout": 14400,
   "global_min_fuzz_time": 300,
