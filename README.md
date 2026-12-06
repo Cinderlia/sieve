@@ -27,6 +27,51 @@ docker run -it --rm sieve/php7run
 
 ```
 
+### Using the Bundled Test Containers
+
+Instead of preparing a target from scratch, you can start from one of the test
+containers shipped under `testcases/`. Each image already contains a running
+target, and the working directory is populated with configuration files and
+`AST/`, so you only need to configure the model, run the crawler, and then
+start hybrid fuzzing.
+
+DVWA is provided as a complete example:
+
+1. Build the image:
+
+   ```bash
+   docker build --allow network.host \
+       -t sieve/dvwa -f testcases/dvwa/Dockerfile testcases/dvwa
+   ```
+
+   If downloads from GitHub are slow, pass a proxy:
+   `--build-arg http_proxy=... --build-arg https_proxy=...`.
+
+2. Start the container and enter the working directory:
+
+   ```bash
+   docker run -d --name dvwa --privileged --shm-size=2g -p 8088:80 sieve/dvwa
+   docker exec -it dvwa su - sv
+   cd dvwa
+   ```
+
+   The working directory is already prepared:
+
+   ```console
+   $ ls
+   AST  initial_url_config.json  symex_config.json  witcher_config.json
+   ```
+
+3. The rest is the same as the manual workflow below:
+
+   - configure the model in [Configure LLM Access](#configure-llm-access),
+   - run the crawler as described in [Run the Modified Crawler](#run-the-modified-crawler),
+   - once the crawl finishes, start hybrid fuzzing as described in
+     [Start Witcher](#start-witcher).
+
+See [testcases/dvwa/README.md](./testcases/dvwa/README.md) for container
+specifics (services, credentials, database).
+
 ## Overview
 
 1. Start and prepare the target server inside the container.
@@ -183,13 +228,16 @@ Typical `.env` keys include:
 
 ```env
 API_KEY=your_api_key
-BASE_URL=https://api.openai.com/v1
+BASE_URL=https://api.openai.com
 MODEL=gpt-5.4-mini
 TEMPERATURE=0.2
 TIMEOUT_S=300
 MAX_TOKENS=8192
 MAX_RETRIES=3
 ```
+
+`BASE_URL` may be given with or without the trailing `/v1`; the client appends
+`/v1/chat/completions` itself.
 
 ## Start Witcher
 

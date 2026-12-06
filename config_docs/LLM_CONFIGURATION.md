@@ -22,7 +22,7 @@ Use the same format in both environment variables and `.env` files:
 
 ```env
 API_KEY=sk-your-actual-api-key
-BASE_URL=https://api.openai.com/v1
+BASE_URL=https://api.openai.com
 MODEL=gpt-5.4-mini
 TEMPERATURE=0.2
 TIMEOUT_S=300
@@ -48,3 +48,4 @@ If a key is not provided by the environment or `.env`, these defaults are used:
 - Environment variables always override `.env` values.
 - `API_KEY` may be empty in configuration, but actual LLM requests will fail if no valid key is provided.
 - `BASE_URL` is normalized by removing a trailing `/`.
+- `BASE_URL` may be given with or without the trailing `/v1`: `https://api.openai.com` and `https://api.openai.com/v1` are equivalent (the client appends `/v1/chat/completions` or `/v1/messages` itself).

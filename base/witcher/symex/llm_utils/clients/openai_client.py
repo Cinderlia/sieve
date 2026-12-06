@@ -8,6 +8,20 @@ from typing import Any, Dict, List, Optional, Union
 from ..core.config import LLMConfig, load_llm_config
 
 
+def _api_endpoint(base_url: str, endpoint: str) -> str:
+    """Build an API endpoint URL from a base URL.
+
+    Accepts base URLs both with and without a trailing ``/v1`` so that
+    ``https://api.openai.com`` and ``https://api.openai.com/v1`` produce the
+    same request URL.
+    """
+    base = (base_url or '').strip().rstrip('/')
+    if base.endswith('/v1'):
+        base = base[:-3]
+    return base + '/v1' + endpoint
+
+
+
 class OpenAIClient:
     """A lightweight OpenAI-compatible chat completion client (urllib-based)."""
     def __init__(self, base_url: str, api_key: str, default_model: Optional[str] = None, timeout_s: float = 60.0):
@@ -45,7 +59,7 @@ class OpenAIClient:
         if isinstance(extra, dict) and extra:
             payload.update(extra)
 
-        url = self.base_url + '/v1/chat/completions'
+        url = _api_endpoint(self.base_url, '/chat/completions')
         req = urllib.request.Request(
             url=url,
             data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
@@ -177,7 +191,7 @@ class AnthropicClient:
         if isinstance(extra, dict) and extra:
             payload.update(extra)
 
-        url = self.base_url + '/v1/messages'
+        url = _api_endpoint(self.base_url, '/messages')
         req = urllib.request.Request(
             url=url,
             data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),

@@ -83,6 +83,9 @@ RUN set -eux; \
 # codecov_conversion.py merges coverages into /tmp/coverages.
 RUN mkdir -p /tmp/coverages && chown sv:sv /tmp/coverages
 
+# Empty root password field so `su` / `su - root` works without a password.
+RUN passwd -d root
+
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
