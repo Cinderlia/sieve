@@ -1,0 +1,6 @@
+-- Database used by phpBB 3.3.0, with a TCP root account for SymEx.
+CREATE DATABASE IF NOT EXISTS `phpbb` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
+FLUSH PRIVILEGES;

@@ -1,0 +1,26 @@
+installer:
+    admin:
+        name: admin
+        password: admin123
+        email: admin@admin.com
+    board:
+        lang: en
+        name: phpBB
+        description: phpBB test board
+    database:
+        dbms: mysqli
+        dbhost: 127.0.0.1
+        dbname: phpbb
+        dbuser: root
+        dbpasswd: ""
+        table_prefix: phpbb_
+    email:
+        enabled: false
+    server:
+        cookie_secure: false
+        server_protocol: "http://"
+        force_server_vars: false
+        server_name: 127.0.0.1
+        server_port: 80
+        script_path: /phpbb
+    extensions: []
