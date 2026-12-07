@@ -1,5 +1,5 @@
 {
-  "testname": "xvwa",
+  "testname": "xvwa_slice",
   "afl_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "wc_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "base_url": "http://127.0.0.1/xvwa",

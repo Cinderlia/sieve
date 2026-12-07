@@ -67,7 +67,7 @@ $ cd /home/sv/das/doctor            # or /home/sv/das/patient
 
 Each directory holds a self-contained `witcher_config.json`, `symex_config.json`
 and `initial_url_config.json`; run `p -c witcher_config.json` from there. The
-`testname` is `das_doctor` / `das_patient`, and the SymEx engine loads
+`testname` is `das_slice_test` / `das_no_sym`, and the SymEx engine loads
 `AST/` from the config directory (hence the symlinks).
 
 ## Notes

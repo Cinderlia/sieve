@@ -1,6 +1,5 @@
 {
   "symex_enabled": true,
-  "app_name": "das",
   "symbolic_seed_kinds": {
     "POST": true,
     "GET": true,

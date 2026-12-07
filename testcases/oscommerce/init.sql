@@ -1,0 +1,6 @@
+-- Database used by osCommerce 2.4.2, with a TCP root account for SymEx.
+CREATE DATABASE IF NOT EXISTS `oscommerce2` DEFAULT CHARACTER SET utf8 COLLATE utf8_unicode_ci;
+
+CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
+FLUSH PRIVILEGES;

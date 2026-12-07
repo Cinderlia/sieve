@@ -1,11 +1,11 @@
 {
-  "testname": "das_patient",
+  "testname": "das_no_sym",
   "afl_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "wc_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "base_url": "http://127.0.0.1/das/",
   "afl_path": "/afl",
   "appdir": "/app/das",
-  "symex_enabled": false,
+  "symex_enabled" : false,
   "ld_library_path": "/wclibs",
   "afl_preload": "/wclibs/lib_db_fault_escalator.so",
   "number_of_refuzzes": 1,
@@ -38,9 +38,7 @@
     "url": "/app/das/index.php",
     "postData": "icPatient=920517105553&password=123&login=",
     "getData": "",
-    "positiveHeaders": {
-      "Location": "patient/patient.php"
-    },
+    "positiveHeaders": {"Location":"patient/patient.php"},
     "positiveBody": "",
     "method": "POST",
     "cgiBinary": "/phpsrc/sapi/cgi/php-cgi",

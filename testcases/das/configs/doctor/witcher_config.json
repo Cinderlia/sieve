@@ -1,11 +1,11 @@
 {
-  "testname": "das_doctor",
+  "testname": "das_slice_test",
   "afl_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "wc_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "base_url": "http://127.0.0.1/das/",
   "afl_path": "/afl",
   "appdir": "/app/das",
-  "symex_enabled": true,
+  "symex_enabled" : true,
   "ld_library_path": "/wclibs",
   "afl_preload": "/wclibs/lib_db_fault_escalator.so",
   "number_of_refuzzes": 1,
@@ -37,18 +37,12 @@
     "url": "/app/das/adminlogin.php",
     "postData": "doctorId=123&password=123&login=",
     "getData": "",
-    "positiveHeaders": {
-      "Location": "doctor/doctordashboard.php"
-    },
+    "positiveHeaders": {"Location":"doctor/doctordashboard.php"},
     "positiveBody": "",
     "method": "POST",
     "cgiBinary": "/phpsrc/sapi/cgi/php-cgi",
     "loginSessionCookie": "PHPSESSID",
     "mandatoryGet": "",
-    "extra_authorized_requests": [
-      {
-        "url": ""
-      }
-    ]
+    "extra_authorized_requests": [{"url": ""}]
   }
 }

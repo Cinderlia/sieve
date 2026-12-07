@@ -5,11 +5,11 @@
   "symbolic_seed_kinds": {
     "POST": true,
     "GET": true,
-    "COOKIE": true,
-    "SESSION": true,
-    "ENV": true,
-    "SQL": true,
-    "FILE": true
+    "COOKIE": false,
+    "SESSION": false,
+    "ENV": false,
+    "SQL": false,
+    "FILE": false
   },
   "paths": {
     "input_dir": "input",

@@ -1,6 +1,5 @@
 {
   "symex_enabled": true,
-  "app_name": "das",
   "enable_llm_slice": true,
   "symbolic_seed_kinds": {
     "POST": true,

@@ -1,5 +1,5 @@
 {
-  "testname": "bwapp",
+  "testname": "bwapp_slice_test",
   "afl_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "wc_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
   "base_url": "http://127.0.0.1/bwapp/bWAPP",
@@ -20,9 +20,9 @@
   "request_crawler": {
     "form_url": "http://127.0.0.1/bwapp/bWAPP/login.php",
     "usernameSelector": "[name=login]",
-    "usernameValue": "bee",
+    "usernameValue": "admin",
     "passwordSelector": "[name=password]",
-    "passwordValue": "bug",
+    "passwordValue": "admin",
     "submitType": "enter",
     "positiveLoginMessage": "Which bug",
     "method": "POST",
@@ -33,7 +33,7 @@
   },
   "direct": {
     "url": "/app/bwapp/bWAPP/login.php",
-    "postData": "login=bee&password=bug&security_level=0&form=submit",
+    "postData": "login=admin&password=admin&security_level=0&form=submit",
     "getData": "",
     "positiveHeaders": {"Location": "portal.php"},
     "positiveBody": "",
