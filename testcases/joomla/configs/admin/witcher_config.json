@@ -1,0 +1,51 @@
+{
+  "testname": "joomla_post_get-re-re",
+  "afl_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
+  "wc_inst_interpreter_binary": "/phpsrc/sapi/cgi/php-cgi",
+  "base_url": "http://127.0.0.1/joomla",
+  "afl_path": "/afl",
+  "appdir": "/app/joomla",
+  "symex_enabled": true,
+  "merge_seed_requests": false,
+  "ld_library_path": "/wclibs",
+  "afl_preload": "/wclibs/lib_db_fault_escalator.so",
+  "number_of_refuzzes": 1,
+  "global_timeout": 14400,
+  "global_min_fuzz_time": 300,
+  "run_timeout": 5000,
+  "timeout": 1200,
+  "script_skip_list": [],
+  "script_random_order": 1,
+  "script_start_index": 0,
+  "script_end_index": 200,
+  "cores": 1,
+  "binary_options": "",
+  "request_crawler": {
+    "form_url": "http://127.0.0.1/joomla/administrator/index.php",
+    "usernameSelector": "[name=username]",
+    "usernameValue": "admin",
+    "passwordSelector": "[name=passwd]",
+    "passwordValue": "admin",
+    "submitType": "enter",
+    "positiveLoginMessage": "Control Panel",
+    "method": "POST",
+    "form_selector": "",
+    "form_submit_selector": "",
+    "ignoreValues": [],
+    "urlUniqueIfValueUnique": []
+  },
+  "direct": {
+    "url": "/app/joomla/administrator/index.php",
+    "postData": "username=admin&passwd=admin&option=com_login&task=login&return=aW5kZXgucGhw&81a913f6826cbf67fdf78dae91d3304c=1",
+    "getData": "",
+    "positiveHeaders": {
+      "Set-Cookie": "b010e801930c2b88263c9daae0afa7c9"
+    },
+    "positiveBody": "",
+    "method": "POST",
+    "cgiBinary": "/phpsrc/sapi/cgi/php-cgi",
+    "loginSessionCookie": "b010e801930c2b88263c9daae0afa7c9=f7q3g63gi2pnm4knqkuo91pa63",
+    "mandatoryGet": "",
+    "extra_authorized_requests": []
+  }
+}
