@@ -31,24 +31,27 @@ needs to be reset.
 
 ## Build
 
-Build the base images first, if they are not present:
+Build the sieve base images first, if they are not present:
 
 ```console
-$ docker/build.sh          # or: script/build.sh, see repository README
+$ docker/build.sh
 ```
 
-Then build the testcase image. If the machine needs a proxy to reach GitHub,
-pass it as a build arg; the XVWA download step uses host networking so a proxy
-listening on `127.0.0.1` works:
+The application source is downloaded during the build, so this step needs
+network access. The download `RUN` uses the host network, which requires
+`--allow network.host`; when the host can only reach the internet through a
+proxy, pass it as a build arg too.
 
 ```console
-$ docker build --network=host -t sieve/xvwa -f testcases/xvwa/Dockerfile testcases/xvwa
-# with a proxy:
+$ export PROXY=http://127.0.0.1:1081
 $ docker build --allow network.host \
-      --build-arg http_proxy=http://127.0.0.1:1080 \
-      --build-arg https_proxy=http://127.0.0.1:1080 \
+      --build-arg http_proxy=$PROXY \
+      --build-arg https_proxy=$PROXY \
       -t sieve/xvwa -f testcases/xvwa/Dockerfile testcases/xvwa
 ```
+
+The source is pinned by commit/tag and checked with SHA-256, so every build
+unpacks the same tree and runs the same steps.
 
 ## Run
 

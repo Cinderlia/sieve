@@ -24,13 +24,18 @@ and an AST tree.
 
 ## Build
 
-```bash
-docker build -t sieve/oscommerce -f testcases/oscommerce/Dockerfile testcases/oscommerce
+Build the sieve base images first, if they are not present:
+
+```console
+$ docker/build.sh
 ```
 
-The build needs no network access: the archive, the database dump and the
-configurations are all in this directory, and the AST is generated from the
-unpacked application.
+The build is fully offline: the source archive, the database dump and the
+configurations all ship in this directory.
+
+```console
+$ docker build -t sieve/oscommerce -f testcases/oscommerce/Dockerfile testcases/oscommerce
+```
 
 ## Run
 

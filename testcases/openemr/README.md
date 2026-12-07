@@ -39,19 +39,27 @@ The image contains:
 
 ## Build
 
-The source is downloaded during the build (the release zip is 167MB), so the
-build needs network access; `--allow network.host` is required because the
-`RUN` step uses the host network:
+Build the sieve base images first, if they are not present:
 
 ```console
+$ docker/build.sh
+```
+
+The application source is downloaded during the build, so this step needs
+network access. The download `RUN` uses the host network, which requires
+`--allow network.host`; when the host can only reach the internet through a
+proxy, pass it as a build arg too.
+
+```console
+$ export PROXY=http://127.0.0.1:1081
 $ docker build --allow network.host \
-      --build-arg http_proxy=http://127.0.0.1:1081 \
-      --build-arg https_proxy=http://127.0.0.1:1081 \
+      --build-arg http_proxy=$PROXY \
+      --build-arg https_proxy=$PROXY \
       -t sieve/openemr -f testcases/openemr/Dockerfile testcases/openemr
 ```
 
-Building the AST is the slow part (OpenEMR has ~9000 PHP files); the resulting
-image is about 1.2GB bigger than `sieve/php7run`.
+The source is pinned by commit/tag and checked with SHA-256, so every build
+unpacks the same tree and runs the same steps.
 
 ## Run
 

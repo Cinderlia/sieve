@@ -33,13 +33,14 @@ The image contains:
 
 ## Build
 
-Build the base images first, if they are not present:
+Build the sieve base images first, if they are not present:
 
 ```console
-$ docker/build.sh          # or: script/build.sh, see repository README
+$ docker/build.sh
 ```
 
-The build is fully offline (the source ships in the context):
+The build is fully offline: the source archive, the database dump and the
+configurations all ship in this directory.
 
 ```console
 $ docker build -t sieve/maxsite -f testcases/maxsite/Dockerfile testcases/maxsite

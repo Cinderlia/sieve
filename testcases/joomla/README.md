@@ -37,11 +37,18 @@ The image contains:
 
 ## Build
 
+Build the sieve base images first, if they are not present:
+
+```console
+$ docker/build.sh
+```
+
+The build is fully offline: the source archive, the database dump and the
+configurations all ship in this directory.
+
 ```console
 $ docker build -t sieve/joomla -f testcases/joomla/Dockerfile testcases/joomla
 ```
-
-The build is fully offline (the source ships in the context).
 
 ## Run and install
 
