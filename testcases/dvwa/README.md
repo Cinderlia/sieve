@@ -54,11 +54,11 @@ $ docker build --allow network.host \
 
 ```console
 $ docker run -d --name dvwa --privileged --shm-size=2g \
-      -p 8088:80 sieve/dvwa
+      -p 8080:80 sieve/dvwa
 ```
 
 
-Open <http://127.0.0.1:8088/dvwa/login.php> with `admin` / `password` — the
+Open <http://127.0.0.1:8080/dvwa/login.php> with `admin` / `password` — the
 database is already installed, so this is enough; security level is `low`.
 
 ## Fuzzing

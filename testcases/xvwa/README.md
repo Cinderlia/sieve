@@ -54,10 +54,10 @@ $ docker build --allow network.host \
 
 ```console
 $ docker run -d --name xvwa --privileged --shm-size=2g \
-      -p 8089:80 sieve/xvwa
+      -p 8080:80 sieve/xvwa
 ```
 
-Open <http://127.0.0.1:8089/xvwa/> — the database is already installed.
+Open <http://127.0.0.1:8080/xvwa/> — the database is already installed.
 
 Accounts: `admin`/`admin`, `xvwa`/`xvwa`, `user`/`vulnerable`.
 

@@ -28,10 +28,10 @@ $ docker build --allow network.host \
 
 ```console
 $ docker run -d --name bwapp --privileged --shm-size=2g \
-      -p 8081:80 sieve/bwapp
+      -p 8080:80 sieve/bwapp
 ```
 
-Open <http://127.0.0.1:8081/bwapp/bWAPP/login.php> and log in as `bee` / `bug`
+Open <http://127.0.0.1:8080/bwapp/bWAPP/login.php> and log in as `bee` / `bug`
 (the database is already installed).
 
 ## Fuzzing

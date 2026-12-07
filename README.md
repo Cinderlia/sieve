@@ -47,7 +47,7 @@ DVWA is provided as a complete example:
 2. Start the container and enter the working directory:
 
    ```bash
-   docker run -d --name dvwa --privileged --shm-size=2g -p 8088:80 sieve/dvwa
+   docker run -d --name dvwa --privileged --shm-size=2g -p 8080:80 sieve/dvwa
    docker exec -it dvwa su - sv
    cd dvwa
    ```

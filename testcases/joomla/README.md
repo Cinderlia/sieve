@@ -47,10 +47,10 @@ The build is fully offline (the source ships in the context).
 
 ```console
 $ docker run -d --name joomla --privileged --shm-size=2g \
-      -p 8084:80 sieve/joomla
+      -p 8080:80 sieve/joomla
 ```
 
-Open <http://127.0.0.1:8084/joomla/installation/index.php> and use:
+Open <http://127.0.0.1:8080/joomla/installation/index.php> and use:
 
 - Database type: MySQLi
 - Host: `127.0.0.1`

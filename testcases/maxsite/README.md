@@ -49,10 +49,10 @@ $ docker build -t sieve/maxsite -f testcases/maxsite/Dockerfile testcases/maxsit
 
 ```console
 $ docker run -d --name maxsite --privileged --shm-size=2g \
-      -p 8085:80 sieve/maxsite
+      -p 8080:80 sieve/maxsite
 ```
 
-Open <http://127.0.0.1:8085/maxsite/> — log in with `admin` / `admin123`
+Open <http://127.0.0.1:8080/maxsite/> — log in with `admin` / `admin123`
 (the login form posts to `/maxsite/login`).
 
 ## Fuzzing
