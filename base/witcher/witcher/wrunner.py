@@ -42,7 +42,9 @@ class Wrunner:
             self.kill()
         except Exception as ex:
             l.error(ex)
-        return self
+        # Never return a truthy value here: that would swallow exceptions raised inside the
+        # `with Wrunner(...)` block (e.g. container startup failures).
+        return False
 
     def __enter__(self):
         return self
@@ -58,9 +60,11 @@ class Wrunner:
                 self.ip = self.target.container.attrs.get("NetworkSettings", {}).get("IPAddress", None)
 
             if self.ip is None or len(self.ip) < 5:
-                networks = self.target.container.attrs.get("NetworkSettings", {}).get("Networks")
+                networks = self.target.container.attrs.get("NetworkSettings", {}).get("Networks") or {}
                 l.info(networks)
                 for n, v in networks.items():
+                    if not isinstance(v, dict):
+                        continue
                     self.ip = v.get("IPAddress", None)
                     if self.ip is not None and len(self.ip) > 5:
                         break
@@ -242,6 +246,7 @@ class Wrunner:
     def is_docker_32bit(self):
         p = self.target.run_command(["ls", "/lib/"])
         stdout, _ = p.communicate()
+        stdout = stdout or b""
         for f in stdout.split(b"\n"):
             if f.startswith(b"lib") and f.endswith(b"so"):
                 f = f.decode('latin-1')
@@ -294,12 +299,21 @@ class Wrunner:
                 else:
                     l.info(f"{testcmd} WORKED!!!!")
                 return p.returncode == 0
-            except TimeoutError as te:
+            except (subprocess.TimeoutExpired, TimeoutError) as te:
                 l.info(f"Command {testcmd} exeeded {timeout} sec timeout")
                 return False
             finally:
-                p.terminate()
-                p.wait()
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
         else:
             return True  # not supported yet
 
@@ -376,6 +390,8 @@ class Wrunner:
         :rtype: object
         """
         tmp_fpath = self.extract_shell_log_to_local()
+        if not tmp_fpath or not os.path.isfile(tmp_fpath):
+            return ""
         with open(tmp_fpath, "rb") as rf:
             out = rf.read().decode("latin-1")
 
@@ -473,6 +489,10 @@ class Wrunner:
         for p in self.ports:
             portfails[p] = True
         l.info(portfails)
+        target_ip = self.get_ip()
+        if not target_ip:
+            l.error("No container IP address found; cannot wait for ports")
+            return False
         attempts = 0
         while True:
             for p in self.ports:
@@ -481,9 +501,12 @@ class Wrunner:
                     l.info(f"p = {p}")
                     ptrn = rf"{p}/(tcp|udp).{{1,5}}open.*"
                     reg = re.compile(ptrn)
-                    nmap_cmd = ["nmap", "-sU", "-sS", f"-p{p}", self.get_ip()]
-                    if os.getuid() != 0:
-                        nmap_cmd.insert(1, "--privileged")
+                    if os.getuid() == 0:
+                        nmap_cmd = ["nmap", "-sU", "-sS", f"-p{p}", target_ip]
+                    else:
+                        # nmap has no "--privileged" flag; unprivileged users must use
+                        # connect scans (TCP) and unprivileged UDP probing.
+                        nmap_cmd = ["nmap", "--unprivileged", "-sU", "-sT", f"-p{p}", target_ip]
 
                     l.info(f"nmap_cmd={nmap_cmd}")
 
@@ -505,7 +528,7 @@ class Wrunner:
                         intp = p
                         if isinstance(p, str):
                             intp = int(p)
-                        result = sock.connect_ex((self.ip, intp))
+                        result = sock.connect_ex((target_ip, intp))
                         if result == 0:
                             portfails[p] = False
                             continue
@@ -546,21 +569,29 @@ class Wrunner:
             self.iid = os.path.basename(os.path.dirname(self.cmd[0]))
         return self.iid
 
+    def _inited_image_repo_tag(self):
+        """Split a repo[:tag] reference so an existing tag is not doubled."""
+        name = str(self.target_name or "")
+        last = name.rsplit("/", 1)[-1]
+        if ":" in last:
+            name = name.rsplit(":", 1)[0]
+        return name, "apps_inited"
+
     def apps_inited_in_docker(self):
         try:
-            t: archr.targets.DockerImageTarget = archr.targets.DockerImageTarget(f"{self.target_name}:apps_inited")
+            repo, tag = self._inited_image_repo_tag()
+            t: archr.targets.DockerImageTarget = archr.targets.DockerImageTarget(f"{repo}:{tag}")
             t.build()
             return True
         except Exception as ex2:
             return False
 
-
-
     def save(self):
         if self.using_inited_container:
             pass
         else:
-            self.target.save(repository=self.target_name, tag=f"apps_inited")
+            repo, tag = self._inited_image_repo_tag()
+            self.target.save(repository=repo, tag=tag)
 
 
     def get_sql_queries(self):

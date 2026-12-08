@@ -373,9 +373,12 @@ class DBBackupManager:
         try:
             self._restore_from_backup_impl()
         except Exception as ex:
-            self._emit("ERROR", f"Database restore failed, this restore was skipped: {ex}")
+            # A half-restored database is worse than a loud failure: the source DB may have been
+            # dropped already. Report and re-raise so the caller aborts instead of fuzzing a broken DB.
+            self._emit("ERROR", f"Database restore failed, aborting instead of fuzzing a possibly broken database: {ex}")
+            raise
 
-    def _restore_from_backup_impl(self) -> None:
+    def _restore_from_backup_impl(self) -> str:
         backup_db = self.state.backup_database
         source_db = self.state.source_database
         if not self.database_exists(backup_db):
@@ -390,23 +393,55 @@ class DBBackupManager:
                 source_database=source_db,
                 backup_database=backup_db,
             )
+        # Make sure the backup is readable before touching the source database, so a broken backup
+        # fails while the source is still intact.
+        self._assert_database_readable(backup_db)
         self._reset_database_contents(source_db)
         self._clone_base_tables(backup_db, source_db)
         self._clone_views(backup_db, source_db)
         self._emit("INFO", f"Restored database from backup: {backup_db} -> {source_db}")
+        return backup_db
+
+    def _assert_database_readable(self, db_name: str) -> None:
+        conn = self._connect(db_name)
+        try:
+            tables = self._list_base_tables(conn)
+            for table in tables:
+                with conn.cursor() as cur:
+                    cur.execute(f"SELECT 1 FROM {self._quote_ident(table)} LIMIT 1")
+                    cur.fetchall()
+        finally:
+            conn.close()
+        self._emit("INFO", f"Backup database verified readable: {db_name} ({len(tables)} tables)")
+
+    def _drop_backup_safely(self, backup_db: str) -> None:
+        source_db = self.state.source_database
+        if not backup_db or backup_db == source_db:
+            self._emit("ERROR", f"Refusing to drop suspicious backup database name: {backup_db!r}")
+            return
+        if source_db and not str(backup_db).startswith(f"{source_db}_"):
+            self._emit("ERROR", f"Refusing to drop backup database {backup_db!r}: it does not look like a backup of {source_db!r}")
+            return
+        self.drop_database(backup_db)
 
     def cleanup_backup(self) -> None:
         if not self.state.enabled:
             return
         backup_db = self.state.backup_database
+        restore_failed = False
         try:
-            self._restore_from_backup_impl()
+            backup_db = self._restore_from_backup_impl()
         except Exception as ex:
-            self._emit("ERROR", f"Database restore failed, continuing with cleanup: {ex}")
+            restore_failed = True
+            self._emit("ERROR", f"Database restore failed, keeping backup {backup_db!r} for retry: {ex}")
+        if restore_failed:
+            # Keep both the backup database and the record so a later run can retry the restore.
+            return
         try:
-            self.drop_database(backup_db)
+            self._drop_backup_safely(backup_db)
         except Exception as ex:
             self._emit("ERROR", f"Failed to delete backup database: {backup_db}: {ex}")
+            return
         try:
             if os.path.isfile(self.record_path):
                 os.remove(self.record_path)
@@ -417,20 +452,24 @@ class DBBackupManager:
     def cleanup_on_interrupt(self) -> None:
         if not self.state.enabled:
             return
+        backup_db = self.state.backup_database
         try:
-            self._restore_from_backup_impl()
+            backup_db = self._restore_from_backup_impl()
         except Exception as ex:
-            self._emit("ERROR", f"Database restore failed during interruption, continuing with cleanup: {ex}")
+            # Never drop the backup when the restore failed: it is the only copy of the original DB.
+            self._emit("ERROR", f"Database restore failed during interruption, keeping backup {backup_db!r}: {ex}")
+            return
         try:
-            self.drop_database(self.state.backup_database)
+            self._drop_backup_safely(backup_db)
         except Exception as ex:
-            self._emit("ERROR", f"Failed to delete backup database during interruption: {self.state.backup_database}: {ex}")
+            self._emit("ERROR", f"Failed to delete backup database during interruption: {backup_db}: {ex}")
+            return
         try:
             if os.path.isfile(self.record_path):
                 os.remove(self.record_path)
         except Exception as ex:
             self._emit("WARN", f"Failed to delete backup record: {self.record_path}: {ex}")
-        self._emit("INFO", f"Restored and deleted backup database during interruption: {self.state.backup_database}")
+        self._emit("INFO", f"Restored and deleted backup database during interruption: {backup_db}")
 
     def drop_database(self, db_name: str) -> None:
         conn = self._connect(None)

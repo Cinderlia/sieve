@@ -37,7 +37,8 @@ class ExternalSeedSync:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._seen_hashes: Set[str] = set()
-        self._seen_paths: Dict[str, float] = {}
+        self._seen_paths: Dict[str, Tuple[float, int]] = {}
+        self._max_seen_paths = 50000
         self._next_id = self._init_next_id()
 
     @staticmethod
@@ -165,12 +166,14 @@ class ExternalSeedSync:
                 continue
 
             try:
-                mtime = os.path.getmtime(fpath)
+                st = os.stat(fpath)
+                stamp = st.st_ctime
+                size = int(st.st_size)
             except OSError:
                 continue
 
-            last_mtime = self._seen_paths.get(fpath)
-            if last_mtime is not None and mtime <= last_mtime:
+            last_seen = self._seen_paths.get(fpath)
+            if last_seen is not None and (stamp, size) <= last_seen:
                 continue
 
             try:
@@ -179,28 +182,48 @@ class ExternalSeedSync:
             except OSError:
                 continue
 
-            self._seen_paths[fpath] = mtime
+            # Only remember the file after it was either validated/imported or classified as
+            # unusable. A failed import stays eligible for the next scan instead of being lost.
             if not data or len(data) > self.max_seed_size:
+                self._seen_paths[fpath] = (stamp, size)
                 continue
 
             env_id = self._extract_env_id(entry)
             resolved_env_id = self._resolve_child_env_id(env_id) if env_id else ""
             digest = hashlib.sha1(data + resolved_env_id.encode("utf-8", errors="ignore")).hexdigest()
             if digest in self._seen_hashes:
+                self._seen_paths[fpath] = (stamp, size)
                 continue
 
-            self._seen_hashes.add(digest)
             out_name = f"id:{self._next_id:06d},src:extseed"
             if resolved_env_id:
                 out_name += f",env:{resolved_env_id}"
-            self._next_id += 1
             out_path = os.path.join(self.sync_queue_dir, out_name)
-            with open(out_path, "wb") as wf:
-                wf.write(data)
+            tmp_path = out_path + ".tmp"
+            try:
+                with open(tmp_path, "wb") as wf:
+                    wf.write(data)
+                os.replace(tmp_path, out_path)
+            except OSError as ex:
+                self.logger(f"[WC] External seed sync: failed to import {fpath}: {ex}")
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                continue
+
+            self._seen_hashes.add(digest)
+            self._seen_paths[fpath] = (stamp, size)
+            self._next_id += 1
             if env_id and resolved_env_id and env_id != resolved_env_id:
                 self.logger(f"[WC] Imported external seed -> {out_path} (env dedup {env_id} -> {resolved_env_id})")
             else:
                 self.logger(f"[WC] Imported external seed -> {out_path}")
+
+        if len(self._seen_paths) > self._max_seen_paths:
+            keep = sorted(self._seen_paths.items(), key=lambda kv: kv[1][0])[-self._max_seen_paths:]
+            self._seen_paths = dict(keep)
 
 
 def start_external_seed_sync(work_dir: str, config: dict, logger=print) -> Optional[ExternalSeedSync]:

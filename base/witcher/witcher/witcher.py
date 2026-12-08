@@ -1,5 +1,7 @@
 import stat
 import os
+import atexit
+import shlex
 import sys
 import base64
 
@@ -32,6 +34,39 @@ from collections import Counter
 
 WITCH_FAIL = "[\033[31mWitcher\033[0m]"
 WITCH_GO = "[\033[32mWitcher\033[0m]"
+
+
+def _read_json_or(path, default):
+    """Read JSON, but never let a truncated/partial state file kill the run.
+
+    Returns `default` (after a warning) when the file is missing/unreadable/corrupt.
+    """
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except (OSError, ValueError) as ex:
+        print(f"{WITCH_FAIL} Could not read JSON state file {path}: {ex}; using default")
+        return default
+
+
+def _atomic_write_json(path, obj, *, indent=None, ensure_ascii=True):
+    """Write JSON state atomically: temp file in the same dir, then os.replace.
+
+    Avoids both the unclosed-handle bug and readers seeing a half-written file.
+    """
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=indent, ensure_ascii=ensure_ascii)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _default_witcher_config() -> dict:
@@ -128,10 +163,11 @@ class Witcher():
         self.fuzz_campaign_status_fn = os.path.join(self.report_dir, "fuzz_campaign_status.json")
         self.fuzz_campaign_status = None
         if os.path.exists(self.fuzz_campaign_status_fn):
-            self.fuzz_campaign_status = json.load(open(self.fuzz_campaign_status_fn,"r"))
+            self.fuzz_campaign_status = _read_json_or(self.fuzz_campaign_status_fn, None)
 
         self.request_data_fn = os.path.join(self.testloc,"request_data.json")
-        self.request_data = json.load(open(self.request_data_fn,"r", encoding='latin-1'))
+        with open(self.request_data_fn, "r", encoding='latin-1') as f:
+            self.request_data = json.load(f)
         self.merge_seed_requests = self._seed_request_merge_enabled()
         self._merge_seed_requests_into_main()
         self._seed_login_cookie_blacklist = set()
@@ -155,7 +191,10 @@ class Witcher():
 
         self.server_env_vars = self.jconfig.get("server_env_vars", {})
         print(self.server_env_vars)
-        self.binary_options = self.jconfig.get("binary_options").split(" ")
+        try:
+            self.binary_options = shlex.split(str(self.jconfig.get("binary_options") or ""))
+        except ValueError as ex:
+            raise ValueError(f"Invalid binary_options in configuration (unbalanced quotes?): {self.jconfig.get('binary_options')!r}") from ex
         self.server_up_msg = self.jconfig.get("server_up_msg")
         self.server_procs = []
         self.kill = False
@@ -411,20 +450,23 @@ class Witcher():
         return expanded_targets if changed else targets
 
     def save_filesdata(self):
-        json.dump(self.fuzz_campaign_status,open(self.fuzz_campaign_status_fn,"w"))
+        _atomic_write_json(self.fuzz_campaign_status_fn, self.fuzz_campaign_status)
 
     def _setup_reaper(self):
         if os.name == "nt":
             return
+        # Become a child subreaper so orphaned grandchildren (php-cgi, afl-fuzz)
+        # reparent to us instead of init and can be reaped at teardown.
         try:
             libc = ctypes.CDLL("libc.so.6")
             libc.prctl(36, 1, 0, 0, 0)
         except Exception:
             pass
-        try:
-            signal.signal(signal.SIGCHLD, self._reap_children)
-        except Exception:
-            pass
+        # Deliberately NO global SIGCHLD handler: a process-wide waitpid(-1) races with
+        # subprocess.Popen and makes Popen.wait()/poll() report a bogus exit code 0
+        # (Python turns ChildProcessError into returncode 0). Reaping is done explicitly
+        # at safe points instead.
+        atexit.register(self._reap_children)
 
     def _reap_children(self, signum=None, frame=None):
         if os.name == "nt":
@@ -619,7 +661,10 @@ class Witcher():
         if self.fuzz_campaign_status is None:
             self.fuzz_campaign_status = []
 
-        assert (trial_index <= len(self.fuzz_campaign_status))
+        if trial_index > len(self.fuzz_campaign_status):
+            raise ValueError(
+                f"trial_index {trial_index} is beyond campaign status length {len(self.fuzz_campaign_status)}"
+            )
 
         if len(self.fuzz_campaign_status) == trial_index:
             last_rootpath = set()
@@ -690,7 +735,14 @@ class Witcher():
             if not interpreter_bin:
                 interpreter_bin = self.jconfig.get("wc_inst_interpreter_binary", "")
 
-            if interpreter_bin.find("php-cgi") > -1:
+            # Judge by the interpreter basename as well as substring, and allow an explicit override
+            # so a renamed/packaged php-cgi binary does not silently disable the route probe.
+            php_probe_cfg = self.jconfig.get("php_route_probe", None)
+            if php_probe_cfg is None:
+                php_probe_enabled = interpreter_bin.find("php-cgi") > -1
+            else:
+                php_probe_enabled = bool(php_probe_cfg)
+            if php_probe_enabled:
                 print(f"[WC] Enabling PHP route probe for {self.appdir}, saving to {probe_log_file}")
                 with open(probe_flag_file, "w") as f:
                     # Write just the app directory for filtering
@@ -878,7 +930,7 @@ class Witcher():
                         #         print(
                         #             f"Skipping {url} because php-cgi being used to evaluate but request url is for non php item target_path={target_path}")
                         #         continue
-                        if interpreter_bin.find("php-cgi") > -1:
+                        if php_probe_enabled:
                             url = urlparse(req["_url"])
                             urlpath = url.path
                             urlpath_u = unquote(urlpath or "")
@@ -957,18 +1009,10 @@ class Witcher():
                                 pass
                             if not (target_path and str(target_path).lower().endswith(".php")):
                                 if urlpath_script in route_map and route_key != urlpath_script:
-                                    raw_target = route_map[urlpath_script]
-                                    app_base_name = os.path.basename(self.appdir.rstrip('/'))
-                                    idx = raw_target.find(f"/{app_base_name}/")
-                                    if idx != -1:
-                                        target_path = os.path.join(self.appdir, raw_target[idx + len(f"/{app_base_name}/"):])
-                                    else:
-                                        target_path = raw_target
-                                    try:
-                                        if isinstance(target_path, str):
-                                            target_path = target_path.replace("\\", "/").rstrip("/\\")
-                                    except Exception:
-                                        pass
+                                    target_path = self._route_entry_target_path(route_map[urlpath_script])
+                                    if not target_path:
+                                        print(f"Skipping {url} because route entry has no usable script: {route_map[urlpath_script]!r}")
+                                        continue
                                 
                                 if not (target_path and str(target_path).lower().endswith(".php")):
                                     # Try to extract .php path from target_path if it doesn't end with .php
@@ -994,7 +1038,11 @@ class Witcher():
                     target_path = req["_url"]
 
                 # if request has user input, this only checks if query params or post data is passed in
-                if req["_url"].find("?") or req["_url"].find("&") or len(req["_postData"]) > 0:
+                # (find() returns -1 when absent, so this still fuzzes every request, including
+                #  requests without query/post input; .get() only avoids a KeyError on _postData)
+                req_url = req.get("_url") or ""
+                req_post_data = req.get("_postData") or ""
+                if req_url.find("?") or req_url.find("&") or len(req_post_data) > 0:
                     print(f" Fuzzing #{fcnt} at '{target_path}'")
                     fcnt += 1
                     if not self.single_target or target_path.find(self.single_target) > -1:
@@ -1016,7 +1064,7 @@ class Witcher():
 
     def save_campaign_status(self):
 
-        json.dump(self.fuzz_campaign_status, open(self.fuzz_campaign_status_fn, "w"))
+        _atomic_write_json(self.fuzz_campaign_status_fn, self.fuzz_campaign_status)
 
     def _time_allocations_path(self, trial_index: int) -> str:
         return os.path.join(self.report_dir, f"time_allocations_trial_{int(trial_index)}.json")
@@ -2114,7 +2162,7 @@ class Witcher():
         if not proc:
             return
         try:
-            if os.name != "nt":
+            if os.name != "nt" and os.getpgid(proc.pid) == proc.pid:
                 os.killpg(proc.pid, signal.SIGTERM)
         except Exception:
             pass
@@ -2165,16 +2213,14 @@ class Witcher():
                 outfile = open(logfpath,"w")
 
                 proc_info = {"server_cmd":server_cmd, "logfile": logfpath, "port":increasing_port, "attempts":0,
-                             "up":False, "env": server_env_vars, "outfile": outfile}
+                             "up":False, "env": server_env_vars, "outfile": outfile, "log_offset":0}
 
-                preexec_fn = None if os.name == "nt" else (lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
                 proc_info["proc"] = subprocess.Popen(
                     server_cmd,
                     env=server_env_vars,
                     stdout=outfile,
                     stderr=outfile,
                     close_fds=True,
-                    preexec_fn=preexec_fn,
                     start_new_session=(os.name != "nt"),
                 )
                 #print(f"Starting up {proc_info}")
@@ -2187,7 +2233,7 @@ class Witcher():
             while not all_servers_up:
                 all_servers_up = True
                 for si in self.server_procs:
-                    if si["attempts"] > 3:
+                    if si["attempts"] >= 3:
                         print("Error trying to bring up servers, exiting...")
                         exit(99)
                     p = si["proc"]
@@ -2196,34 +2242,39 @@ class Witcher():
                     if p.poll() is None:  # process is still running
                         if os.path.exists(si["logfile"]):
                             with open(si["logfile"], "r") as lf:
+                                lf.seek(si.get("log_offset", 0))
                                 data = lf.read()
-                                if data.find(self.server_up_msg) > -1:
+                                # Empty server_up_msg means "no marker configured": fall through to the
+                                # fixed grace sleep below instead of matching every file (str.find("")==0).
+                                if self.server_up_msg and data.find(self.server_up_msg) > -1:
                                     si["up"] = True
                     else: # process is stopped
                         if not si["up"]:
-                            print(f"DOING: pkill -P {p.pid}")
-                            os.system(f"pkill -P {p.pid}")
-                            print(f"DOING: pkill -9 -f {si['port']}")
-                            os.system(f"pkill -9 -f {si['port']}")
+                            print(f"DOING: terminate process group {p.pid}")
                             try:
-                                p.wait(timeout=1)
-                            except Exception:
-                                pass
-                            print("attempting to bring up again.")
+                                self._terminate_and_reap(p)
+                            except Exception as ex:
+                                print(f"ERROR stopping crashed server: {ex}")
+                            si["attempts"] += 1
+                            print(f"attempting to bring up again (attempt {si['attempts']}).")
                             try:
                                 si["outfile"].close()
                             except Exception:
                                 pass
+                            # Only scan text written after this restart; the previous run's success
+                            # banner must not count as "the server just came up".
+                            try:
+                                si["log_offset"] = os.path.getsize(si["logfile"])
+                            except OSError:
+                                si["log_offset"] = 0
                             outfile = open(si["logfile"], "a")
                             si["outfile"] = outfile
-                            preexec_fn = None if os.name == "nt" else (lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
                             si["proc"] = subprocess.Popen(
                                 si["server_cmd"],
                                 env=si["env"],
                                 stdout=outfile,
                                 stderr=outfile,
                                 close_fds=True,
-                                preexec_fn=preexec_fn,
                                 start_new_session=(os.name != "nt"),
                             )
                         else:
@@ -2251,27 +2302,19 @@ class Witcher():
         for si in self.server_procs:
             p = si["proc"]
             if p:
-                print(f"\tDOING: pkill -P {p.pid}")
-                os.system(f"pkill -P {p.pid}")
-            if p and p.poll() is None:
+                print(f"\tDOING: terminate process group {p.pid}")
                 try:
                     self._terminate_and_reap(p)
                 except Exception as ex:
                     print(f"ERROR with bringing down {ex}")
-            else:
-                try:
-                    p.wait(timeout=1)
-                except Exception:
-                    pass
-            print(f"\tDOING: pkill -9 -f {si['port']}")
-            os.system(f"pkill -f {si['port']}")
-            os.system(f"pkill -9 -f 'port={si['port']}'") # just to be sure!
             try:
                 si["outfile"].close()
             except Exception:
                 pass
 
         self.server_procs = []
+        # Flush any orphans adopted via PR_SET_CHILD_SUBREAPER now that servers are gone.
+        self._reap_children()
 
 
 
@@ -2347,6 +2390,10 @@ class Witcher():
         if path_info:
             os.environ["PATH_INFO"] = path_info
             print(f"Setting PATH_INFO: {path_info}")
+        else:
+            # PATH_INFO is process-global: a stale value from the previous target would leak into
+            # every later fuzz run (e.g. php-cgi routing to the wrong script).
+            os.environ.pop("PATH_INFO", None)
 
         if target_path.startswith("http"):
             binary_options = self.change_url_to_target(target_path)
@@ -2451,8 +2498,16 @@ class Witcher():
         # ----------------------------------------
 
         def _pre_afl_instance_start(instance_cnt):
-            if self.db_backup_manager is not None:
-                self.db_backup_manager.restore_from_backup()
+            # Restoring the DB is a full DROP+clone of every table. Doing it once per
+            # target (before the first AFL instance) keeps startup identical while avoiding
+            # N full clones and the concurrent-instance races that came from restoring for
+            # every core.
+            if self.db_backup_manager is None:
+                return
+            if getattr(self, "_db_restored_for_start", False):
+                return
+            self.db_backup_manager.restore_from_backup()
+            self._db_restored_for_start = True
 
         fuzzer = Phuzzer.phactory(phuzzer_type=Phuzzer.WITCHER_AFL, target=self.fuzzer_target_binary, target_opts=binary_options,
                                   work_dir=self.work_dir, seeds=seeds, afl_count=self.cores,
@@ -2495,6 +2550,8 @@ class Witcher():
                     wf.write("[%s] [ERROR] Failed to initialize database backup management; database backup/restore was skipped: %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), str(ex)))
             except Exception:
                 pass
+        # Fresh restore for this target's AFL instance group.
+        self._db_restored_for_start = False
         fuzzer.start()
         self.symex_handle = start_symex_hybrid(
             work_dir=self.work_dir,
@@ -2542,9 +2599,11 @@ class Witcher():
                     reporter.set_startup_values(successcnt, len(failedseeds), len(weakseeds), logfilesize)
                     if forkfailcnt >= 1:
                         print(f"[*]\033[31mError at least 1 instance failed to communicate with fork server \033[0m")
-                        import ipdb
-                        ipdb.set_trace()
-                        raise Exception("Fork server handshake failure count too high")
+                        fuzzer_log = getattr(fuzzer, "log_file", "")
+                        raise RuntimeError(
+                            f"Fork server handshake failure count too high: forkfail={forkfailcnt}, "
+                            f"check the fuzzer log at {fuzzer_log or '<unknown>'}"
+                        )
 
                     if successcnt + len(start_results['failedseeds']) == self.cores or (run_time > 120 and logfilesize > 0) or run_time > 300:
                         verified_start = True
@@ -2713,8 +2772,8 @@ class Witcher():
             if self.db_backup_manager is not None:
                 self.db_backup_manager.cleanup_backup()
                 self.db_backup_manager = None
-            if self.kill:
-                exit(199)
+            if self.kill and sys.exc_info()[0] is None:
+                sys.exit(199)
         return start_results
 
     def _get_coverage_group_key(self) -> str:
@@ -2881,28 +2940,47 @@ class Witcher():
                         f"\033[31mError couldn't copy results from {self.work_dir} to {dst}. "
                         f"first_error={first_err!r}; retry_error={second_err!r}\033[0m\n"
                     )
+                    raise RuntimeError(
+                        f"Could not copy fuzzing results from {self.work_dir} to {dst} after retry; "
+                        f"refusing to silently lose this target's results"
+                    ) from second_err
 
     def copy_fuzzer_results_to_output(self, trial_index, target_path):
 
         src = self.results_target_dir(trial_index, target_path)
+        if not os.path.isdir(src):
+            print(f"Copy from src-{src} to {Witcher.WORKING_DIR} skipped: source results do not exist yet")
+            return
         print(f"Copy from src-{src} to {Witcher.WORKING_DIR}")
         if os.path.exists(Witcher.WORKING_DIR):
             shutil.rmtree(Witcher.WORKING_DIR)
         shutil.copytree(src, Witcher.WORKING_DIR)
 
     def build_methd_map(self, methods):
-        tot = sum(methods.values())
+        if not methods:
+            return ""
+        counts = {}
+        for k, v in methods.items():
+            try:
+                counts[k] = max(int(v or 0), 0)
+            except (TypeError, ValueError):
+                counts[k] = 0
+        tot = sum(counts.values())
+        if tot <= 0:
+            return ""
         outlist = []
 
-        for k, v in sorted(methods.items(), key=lambda item:item[1]):
+        for k, v in sorted(counts.items(), key=lambda item:item[1]):
             cnt = max(int(round(v / tot * 16)), 1)
             for _ in range(0, cnt):
                 outlist.append(k)
 
         if len(outlist) < 16:
-            outlist = outlist[:16 - len(outlist)]
+            # Pad to 16 slots with the most frequent method (the original slice was a no-op).
+            most_common = max(counts, key=lambda k: counts[k])
+            outlist.extend([most_common] * (16 - len(outlist)))
 
-        outlist = outlist[:-1] if len(outlist) > 16 else outlist
+        outlist = outlist[:16]
 
         return ",".join(outlist)
 
@@ -2927,13 +3005,50 @@ class Witcher():
             out_opts.append(cmdopt.replace("@@url@@", strurl))
         return out_opts
 
+    def _route_entry_target_path(self, route_entry):
+        """Convert a route_map value into a filesystem path inside self.appdir.
+
+        route_map values may be a plain script path or a dict (e.g. {"script": ...});
+        the old inline code called .find() on the value and crashed for dict entries.
+        Returns "" when no usable script path can be derived.
+        """
+        if isinstance(route_entry, dict):
+            raw_target = route_entry.get("script") or route_entry.get("path") or ""
+        else:
+            raw_target = route_entry
+        if not raw_target or not isinstance(raw_target, str):
+            return ""
+        app_base_name = os.path.basename(self.appdir.rstrip("\\/"))
+        marker = f"/{app_base_name}/"
+        idx = raw_target.find(marker)
+        if idx != -1:
+            target_path = os.path.join(self.appdir, raw_target[idx + len(marker):])
+        else:
+            target_path = raw_target
+        return target_path.replace("\\", "/").rstrip("\\/")
 
     def create_war_filter(self):
+        filter_path = "/dev/shm/javafilters.dat"
+        if not self.war_path:
+            # Do not leave filters from a previous (different) app lying around.
+            try:
+                if os.path.exists(filter_path):
+                    os.remove(filter_path)
+            except OSError:
+                pass
+            return
         if self.war_path:
-            filelist = subprocess.check_output(["jar","-tf",self.war_path])
-            filelist = filelist.decode().split("\n")
+            try:
+                filelist = subprocess.check_output(["jar", "-tf", self.war_path])
+            except FileNotFoundError:
+                print("[Witcher] Warning: `jar` not found on PATH; skipping Java filter generation")
+                return
+            except subprocess.CalledProcessError as ex:
+                print(f"[Witcher] Warning: `jar -tf {self.war_path}` failed ({ex}); skipping Java filter generation")
+                return
+            filelist = filelist.decode(errors="replace").split("\n")
             print(filelist)
-            with open("/dev/shm/javafilters.dat", "w") as jfilters:
+            with open(filter_path, "w") as jfilters:
                 for f in filelist:
                     if f.endswith(".class"):
                         classfn = f.replace("WEB-INF/", "").replace("classes/","").replace("/",".").replace(".class","")
@@ -2965,6 +3080,45 @@ class Witcher():
         #                     print(class_fn)
         #                     jfilters.write(class_fn + "\n")
 
+    @staticmethod
+    def _next_crash_id(crash_dir):
+        # len(glob) used to collide after a file was deleted/replaced; track the max id instead.
+        max_id = -1
+        for path in glob.glob(os.path.join(crash_dir, "id:*")):
+            name = os.path.basename(path)
+            try:
+                num = int(name.split("id:", 1)[1].split(",", 1)[0])
+            except (IndexError, ValueError):
+                continue
+            if num > max_id:
+                max_id = num
+        return max_id + 1
+
+    @staticmethod
+    def _build_showmap_script(afl_line, map_name, cat_str):
+        """Turn a shell AFL command line into an afl-showmap replay pipeline.
+
+        The line is tokenized with shlex (quoted args survive) and re-quoted on output;
+        the previous str.split(" ") mangled quoted arguments.
+        """
+        try:
+            args = shlex.split(afl_line)
+        except ValueError as ex:
+            print(f"[Witcher] Warning: cannot parse AFL command line for replay script: {ex}")
+            return None
+        if not args:
+            return None
+        out_args = [f"{os.path.dirname(args[0])}/afl-showmap", "-o", f"/tmp/map-{map_name}"]
+        argindex = 1
+        while argindex < len(args):
+            arg = args[argindex]
+            if arg in ("-i", "-o", "-x", "-M"):
+                argindex += 2
+            else:
+                out_args.append(arg)
+                argindex += 1
+        return cat_str + " | " + " ".join(shlex.quote(a) for a in out_args)
+
     def save_crashing_seed(self, seedpath: str, url_path: str, seed_kind: str = "bad-seed") -> None:
         """
         Saves a seed that AFL reported as crashing
@@ -2981,7 +3135,7 @@ class Witcher():
         crash_file_dpath = os.path.join(self.report_dir, 'seed-crashes', seed_kind)
         os.makedirs(crash_file_dpath, exist_ok=True)
 
-        fid = len(glob.glob(os.path.join(crash_file_dpath, "id:*")))
+        fid = self._next_crash_id(crash_file_dpath)
 
         crash_fname = os.path.join(crash_file_dpath, f"id:{fid:06},{encoded_url_path},src:{os.path.basename(seedpath)},crash")
         crash_fname = os.path.realpath(crash_fname)
@@ -2999,18 +3153,11 @@ class Witcher():
         for line in scr.split("\n"):
             if line.find("afl-fuzz") > -1:
                 out_scr += """SCRIPT_DIR="$(cd "$(dirname $0)" > /dev/null && pwd)" \n"""
-                args = line.split(" ")
-
-                out_args = [f"{os.path.dirname(args[0])}/afl-showmap", "-o", f"/tmp/map-{os.path.basename(seedpath)}"]
-                argindex = 1
-                while argindex < len(args):
-                    arg = args[argindex]
-                    if arg == "-i" or arg == "-o" or arg == "-x" or arg == "-M":
-                        argindex += 2
-                    else:
-                        out_args.append(arg)
-                        argindex += 1
-                out_scr += cat_str + " | " + " ".join(out_args) + "\n"
+                replay = self._build_showmap_script(line, os.path.basename(seedpath), cat_str)
+                if replay is None:
+                    out_scr += line + "\n"
+                else:
+                    out_scr += replay + "\n"
 
             else:
                 out_scr += line + "\n"
@@ -3032,7 +3179,7 @@ class Witcher():
             for src in glob.glob(os.path.join(cdir, 'id:*')):
                 if src+url_path in self.saved_seeds:
                     continue
-                fid = len(glob.glob(os.path.join(crash_file_dpath, "id:*")))
+                fid = self._next_crash_id(crash_file_dpath)
                 src_label = f"{fuzzer_dir}__{os.path.basename(src)}"
                 dst = os.path.join(crash_file_dpath, f"id:{fid:06},{encoded_url_path},src:{src_label},crash")
                 dst = os.path.realpath(dst)
@@ -3045,17 +3192,11 @@ class Witcher():
                 for line in scr.split("\n"):
                     if line.find("afl-fuzz") > -1:
                         out_scr += """SCRIPT_DIR="$(cd "$(dirname $0)" > /dev/null && pwd)" \n"""
-                        args = line.split(" ")
-                        out_args = [f"{os.path.dirname(args[0])}/afl-showmap", "-o", f"/tmp/map-{os.path.basename(src)}"]
-                        argindex = 1
-                        while argindex < len(args):
-                            arg = args[argindex]
-                            if arg == "-i" or arg == "-o" or arg == "-x" or arg == "-M":
-                                argindex += 2
-                            else:
-                                out_args.append(arg)
-                                argindex += 1
-                        out_scr += cat_str + " | " + " ".join(out_args) + "\n"
+                        replay = self._build_showmap_script(line, os.path.basename(src), cat_str)
+                        if replay is None:
+                            out_scr += line + "\n"
+                        else:
+                            out_scr += replay + "\n"
                     else:
                         out_scr += line + "\n"
                 exec_fpath = f"{dst}.sh"
@@ -3506,4 +3647,4 @@ class Witcher():
                 try:
                     os.kill(1, signal.SIGQUIT)
                 except Exception as e:
-                    print('Could not kill supervisor: ' + e + '\n')
+                    print(f"Could not kill supervisor: {e!r}\n")
