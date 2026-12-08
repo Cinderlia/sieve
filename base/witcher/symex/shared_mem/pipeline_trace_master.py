@@ -159,7 +159,8 @@ def _preload_trace_cache(*, trace_path: str, trace_index_path: str, logger: Logg
     return stats
 
 
-def _execute_analyze_job(job: Dict[str, object], logger: Optional[Logger] = None) -> Dict[str, object]:
+def _execute_analyze_job(job: Dict[str, object], logger: Optional[Logger] = None, run_root: Optional[str] = None) -> Dict[str, object]:
+    run_root = os.path.abspath(str(run_root or os.getcwd()))
     seq = int(job.get("seq") or 0)
     llm_test_mode = bool(job.get("llm_test_mode"))
     sql_mode = bool(job.get("sql_mode"))
@@ -183,9 +184,9 @@ def _execute_analyze_job(job: Dict[str, object], logger: Optional[Logger] = None
             llm_test_mode=bool(llm_test_mode),
             release_token=False,
         )
-        artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
+        artifact_info = _collect_analyze_artifacts(run_root=run_root, seq=int(seq))
         try:
-            with open(os.path.join(str(artifact_info.get("logs_dir") or os.path.join(os.getcwd(), "test", "seqs", "seq_%d" % int(seq), "logs")), "parent_exit_observation.ndjson"), "a", encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(str(artifact_info.get("logs_dir") or os.path.join(run_root, "test", "seqs", "seq_%d" % int(seq), "logs")), "parent_exit_observation.ndjson"), "a", encoding="utf-8", errors="replace") as f:
                 f.write(json.dumps({
                     "ts": int(time.time()),
                     "phase": "shared_mem_run_analyze_job_done",
@@ -218,9 +219,9 @@ def _execute_analyze_job(job: Dict[str, object], logger: Optional[Logger] = None
             "artifacts": artifact_info,
         }
     except Exception as exc:
-        artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
+        artifact_info = _collect_analyze_artifacts(run_root=run_root, seq=int(seq))
         try:
-            with open(os.path.join(str(artifact_info.get("logs_dir") or os.path.join(os.getcwd(), "test", "seqs", "seq_%d" % int(seq), "logs")), "parent_exit_observation.ndjson"), "a", encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(str(artifact_info.get("logs_dir") or os.path.join(run_root, "test", "seqs", "seq_%d" % int(seq), "logs")), "parent_exit_observation.ndjson"), "a", encoding="utf-8", errors="replace") as f:
                 f.write(json.dumps({
                     "ts": int(time.time()),
                     "phase": "shared_mem_run_analyze_job_failed",
@@ -363,7 +364,7 @@ def _handle_connection(conn, *, paths: Dict[str, str], executor, logger: Logger,
                         },
                     },
                 )
-            future = executor.submit(_execute_analyze_job, job, logger)
+            future = executor.submit(_execute_analyze_job, job, logger, paths["run_dir"])
             result = future.result()
             with state_lock:
                 metrics["inflight_jobs"] = max(0, int(metrics.get("inflight_jobs") or 0) - 1)
@@ -849,7 +850,8 @@ def stop_pipeline_trace_master(handle: Optional[dict], *, logger=None, caller: s
         stop_audit = {}
     if logger is not None:
         try:
-            logger.warning(
+            log_stop = logger.info if str(reason or "").startswith("pipeline_shutdown") else logger.warning
+            log_stop(
                 "pipeline_trace_master_stop_called",
                 caller=str(caller or ""),
                 reason=str(reason or ""),

@@ -339,7 +339,10 @@ def _restart_pipeline_trace_master_with_retry(*, cfg, trace_path: str, trace_ind
         raise RuntimeError("pipeline trace master module unavailable: %s" % str(exc))
     handle = current_handle
     for attempt in range(1, max(1, int(max_attempts)) + 1):
-        logger.warning("pipeline_trace_master_restart_attempt", attempt=int(attempt))
+        if current_handle is None and attempt == 1:
+            logger.info("pipeline_trace_master_start_attempt", attempt=int(attempt))
+        else:
+            logger.warning("pipeline_trace_master_restart_attempt", attempt=int(attempt))
         try:
             if handle is not None:
                 stop_pipeline_trace_master(
@@ -361,7 +364,10 @@ def _restart_pipeline_trace_master_with_retry(*, cfg, trace_path: str, trace_ind
             logger=logger,
         )
         if handle is not None:
-            logger.info("pipeline_trace_master_restart_ok", attempt=int(attempt))
+            if current_handle is None and attempt == 1:
+                logger.info("pipeline_trace_master_start_ok", attempt=int(attempt))
+            else:
+                logger.info("pipeline_trace_master_restart_ok", attempt=int(attempt))
             _clear_pipeline_restart_request()
             return handle
         time.sleep(1.0)
@@ -477,6 +483,34 @@ def _heartbeat_is_fresh(artifact_info: Optional[Dict[str, object]], *, stale_aft
     if mtime <= 0.0:
         return False
     return (time.time() - mtime) <= max(1.0, float(stale_after_sec))
+
+
+def _submit_error_is_infra(error_text: str) -> bool:
+    """True only when the failure means the PTM socket/process is unreachable.
+
+    Job-level errors (for example a file write race inside analyze_if_line) must
+    not restart the whole PTM: restarting kills every other in-flight analysis
+    sharing that socket.
+    """
+    text = str(error_text or "").lower()
+    if not text:
+        return False
+    if ".sock" in text:
+        return True
+    return any(
+        k in text
+        for k in (
+            "connection refused",
+            "connection reset",
+            "broken pipe",
+            "cannot connect",
+            "no route to host",
+            "transport endpoint is not connected",
+            "timed out",
+            "timeout",
+            "socket",
+        )
+    )
 
 
 def _pid_alive(pid: int) -> Optional[bool]:
@@ -1165,10 +1199,12 @@ async def _run_analyze_seq(
                             socket_path=current_sock,
                             stale_after_sec=25.0,
                         )
+                        _wait_hb_pid = int(_wait_artifacts.get("heartbeat_pid") or 0)
+                        _wait_hb_pid_alive = _pid_alive(_wait_hb_pid) if _wait_hb_pid > 0 else None
                         if error_text == "empty_response" and (
                             bool(_wait_artifacts.get("analysis_output_exists"))
                             or _heartbeat_is_fresh(_wait_artifacts, stale_after_sec=25.0)
-                        ):
+                        ) and _wait_hb_pid_alive is not False:
                             if logger is not None:
                                 logger.warning(
                                     "analyze_worker_restart_skipped_live_heartbeat",
@@ -1179,6 +1215,7 @@ async def _run_analyze_seq(
                                     heartbeat_stage=str(_wait_artifacts.get("heartbeat_stage") or ""),
                                     heartbeat_status=str(_wait_artifacts.get("heartbeat_status") or ""),
                                     heartbeat_pid=int(_wait_artifacts.get("heartbeat_pid") or 0),
+                                    heartbeat_pid_alive=_wait_hb_pid_alive,
                                 )
                             _write_parent_exit_observation(
                                 run_root=os.getcwd(),
@@ -1202,6 +1239,19 @@ async def _run_analyze_seq(
                         )
                         if not (shared_enabled and shared_mode == "master_worker" and attempt == 0):
                             break
+                        if not _submit_error_is_infra(error_text):
+                            if logger is not None:
+                                logger.warning(
+                                    "analyze_worker_submit_job_error_no_restart",
+                                    seq=int(seq),
+                                    attempt=int(attempt + 1),
+                                    error=error_text,
+                                )
+                            _update_pipeline_trace_master_fallback_state(
+                                seq=int(seq),
+                                reason="job_error:%s" % error_text,
+                            )
+                            return
                         _request_pipeline_trace_master_restart(
                             "submit_failed:%s" % error_text,
                             logger=logger,

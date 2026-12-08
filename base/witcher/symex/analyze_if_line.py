@@ -71,7 +71,7 @@ def _atomic_write_text(path: str, text: str) -> None:
     if not out_path:
         return
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    tmp_path = out_path + ".tmp"
+    tmp_path = "%s.tmp.%d.%d" % (out_path, os.getpid(), threading.get_ident())
     with open(tmp_path, "w", encoding="utf-8", errors="replace") as f:
         f.write(text or "")
     os.replace(tmp_path, out_path)
@@ -1603,7 +1603,7 @@ def _write_seed_env_profile(
     except Exception:
         return ""
     out_path = os.path.join(out_dir, "%s.env" % env_id)
-    tmp_path = out_path + ".tmp"
+    tmp_path = "%s.tmp.%d.%d" % (out_path, os.getpid(), threading.get_ident())
     try:
         with open(tmp_path, "w", encoding="utf-8", errors="replace") as wf:
             for key in sorted(str(k).strip() for k in env_change_map.keys() if str(k).strip()):
@@ -1669,7 +1669,7 @@ def _materialize_solution_file_payloads(
         filename = _safe_file_name(desc.get("filename"), default="payload.bin")
         out_name = f"seed{int(external_seed_id):06d}_seq{int(seq)}_{rand}_{filename}"
         out_path = os.path.join(_WITCHER_FILE_TMP_DIR, out_name)
-        tmp_path = out_path + ".tmp"
+        tmp_path = "%s.tmp.%d.%d" % (out_path, os.getpid(), threading.get_ident())
         raw = base64.b64decode(str(desc.get("content_base64") or "").encode("ascii"), validate=False)
         with open(tmp_path, "wb") as wf:
             wf.write(raw)
@@ -4608,7 +4608,9 @@ def run_analyze_job(
     last_obj = {}
     try:
         for attempt_idx in range(total_attempts):
-            _write_slice_debug_status(getattr(cfg, 'test_dir', os.path.join(os.getcwd(), 'test', 'seqs', f'seq_{int(seq)}')), seq=int(seq), stage='run_analyze_job_pre_run', slice_signal=slice_signal)
+            _test_root = getattr(cfg, 'test_dir', os.path.join(os.getcwd(), 'test'))
+            _seq_debug_dir = os.path.join(_test_root, 'seqs', f'seq_{int(seq)}')
+            _write_slice_debug_status(_seq_debug_dir, seq=int(seq), stage='run_analyze_job_pre_run', slice_signal=slice_signal)
             last_obj, symbolic_empty = _run_analyze_once(
                 n=int(seq),
                 cfg=cfg,

@@ -498,6 +498,9 @@ class Witcher():
             env["MANDATORY_POST"] = direct["mandatory_post"]
 
         env["SERVER_NAME"] = env.get("SERVER_NAME","witcher")
+        if not env.get("HTTP_HOST"):
+            parsed_base_url = urlparse(str(self.jconfig.get("base_url", "") or ""))
+            env["HTTP_HOST"] = parsed_base_url.netloc or "127.0.0.1"
         if not self.no_fault_escalation:
             env["STRICT"] = "1"
         self.use_reqr = True if "R" in self.testver else False
@@ -516,7 +519,7 @@ class Witcher():
             if self.testver.startswith("WIC"):
                 env["WC_INSTRUMENTATION"] = "1"
                 env["NO_WC_EXTRA"] = "1"
-            elif self.testver.startswith("EX"):
+            elif self.testver.startswith("EX") or self.testver == self.SIEVE:
                 env["WC_INSTRUMENTATION"] = "1"
         return env
 
