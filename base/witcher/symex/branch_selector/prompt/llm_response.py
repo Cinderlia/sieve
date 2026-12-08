@@ -142,6 +142,18 @@ def parse_llm_response(text: str, logger: Optional[Logger] = None) -> List[List[
         raw = obj.get("raw")
         if isinstance(raw, str):
             obj = _parse_obj(raw)
+    if isinstance(obj, dict):
+        # Tolerate wrapper objects such as {"selections": [1, 2]} or
+        # {"groups": [[1, 2], [3]]}; without this the batch is parsed as empty.
+        list_values = [v for v in obj.values() if isinstance(v, (list, tuple))]
+        if len(list_values) == 1:
+            obj = list(list_values[0])
+        elif len(list_values) > 1:
+            for key in ("groups", "selections", "seqs", "result", "data"):
+                v = obj.get(key)
+                if isinstance(v, (list, tuple)):
+                    obj = list(v)
+                    break
     if obj is None:
         if logger is not None:
             logger.warning("llm_response_parse_failed")

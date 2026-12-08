@@ -428,6 +428,43 @@ def _collect_analyze_artifacts(*, run_root: str, seq: int) -> Dict[str, object]:
     return payload
 
 
+def _analysis_output_state(analysis_output_path: str, *, fresh_within_sec: float) -> Dict[str, object]:
+    """Classify analysis_output_N.json: only a complete, fresh, non-error object counts as done."""
+    path = str(analysis_output_path or "")
+    out: Dict[str, object] = {"path": path, "complete": False, "reason": ""}
+    if not path:
+        out["reason"] = "no_path"
+        return out
+    try:
+        st = os.stat(path)
+    except Exception:
+        out["reason"] = "missing"
+        return out
+    out["size"] = int(st.st_size)
+    out["age_sec"] = float(max(0.0, time.time() - float(st.st_mtime)))
+    if int(st.st_size) <= 0:
+        out["reason"] = "empty"
+        return out
+    if float(out["age_sec"]) > max(1.0, float(fresh_within_sec)):
+        out["reason"] = "stale"
+        return out
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            obj = json.load(f)
+    except Exception:
+        out["reason"] = "unparseable"
+        return out
+    if not isinstance(obj, dict):
+        out["reason"] = "not_object"
+        return out
+    if obj.get("error"):
+        out["reason"] = "error_payload"
+        return out
+    out["complete"] = True
+    out["reason"] = "ok"
+    return out
+
+
 def _heartbeat_is_fresh(artifact_info: Optional[Dict[str, object]], *, stale_after_sec: float = 25.0) -> bool:
     if not isinstance(artifact_info, dict):
         return False
@@ -493,9 +530,13 @@ def _probe_analyze_liveness(
     heartbeat_fresh = _heartbeat_is_fresh(artifact_info, stale_after_sec=stale_after_sec)
     inferred_status = "unknown"
     inferred_cause = "unknown"
-    if bool(artifact_info.get("analysis_output_exists")):
+    output_state = _analysis_output_state(
+        str(artifact_info.get("analysis_output_path") or ""),
+        fresh_within_sec=max(30.0, float(stale_after_sec)),
+    )
+    if bool(output_state.get("complete")):
         inferred_status = "completed"
-        inferred_cause = "analysis_output_present"
+        inferred_cause = "analysis_output_complete"
     elif bool(artifact_info.get("heartbeat_status_exists")) and heartbeat_pid_alive is False and heartbeat_fresh:
         inferred_status = "dead"
         inferred_cause = "heartbeat_recent_but_pid_dead"
@@ -545,10 +586,12 @@ async def _wait_for_live_heartbeat_or_output(
     stale_after_sec: float = 25.0,
 ) -> Dict[str, object]:
     deadline = time.time() + max(0.5, float(wait_sec))
+    fresh_window = max(30.0, float(stale_after_sec))
     last = _collect_analyze_artifacts(run_root=run_root, seq=int(seq))
     while time.time() < deadline:
         last = _collect_analyze_artifacts(run_root=run_root, seq=int(seq))
-        if bool(last.get("analysis_output_exists")):
+        out_state = _analysis_output_state(str(last.get("analysis_output_path") or ""), fresh_within_sec=fresh_window)
+        if bool(out_state.get("complete")):
             return last
         if _heartbeat_is_fresh(last, stale_after_sec=stale_after_sec):
             return last
@@ -652,6 +695,7 @@ async def _monitor_analyze_process(*, run_root: str, seq: int, proc, poll_sec: f
 
 async def _wait_for_analyze_startup(*, run_root: str, seq: int, proc, timeout_sec: float = 3.0) -> Tuple[bool, Dict[str, object], Optional[int]]:
     deadline = time.time() + max(0.5, float(timeout_sec))
+    fresh_window = max(30.0, float(timeout_sec) * 10.0)
     last = _collect_analyze_artifacts(run_root=run_root, seq=int(seq))
     while time.time() < deadline:
         rc = proc.returncode
@@ -661,14 +705,16 @@ async def _wait_for_analyze_startup(*, run_root: str, seq: int, proc, timeout_se
             except Exception:
                 rc = None
         last = _collect_analyze_artifacts(run_root=run_root, seq=int(seq))
-        if bool(last.get("heartbeat_status_exists")) or bool(last.get("analysis_output_exists")):
+        out_state = _analysis_output_state(str(last.get("analysis_output_path") or ""), fresh_within_sec=fresh_window)
+        if bool(last.get("heartbeat_status_exists")) or bool(out_state.get("complete")):
             return True, last, rc
         if rc is not None:
             return False, last, int(rc)
         await asyncio.sleep(0.2)
     last = _collect_analyze_artifacts(run_root=run_root, seq=int(seq))
     rc = proc.returncode
-    return bool(last.get("heartbeat_status_exists")) or bool(last.get("analysis_output_exists")), last, (int(rc) if rc is not None else None)
+    out_state = _analysis_output_state(str(last.get("analysis_output_path") or ""), fresh_within_sec=fresh_window)
+    return bool(last.get("heartbeat_status_exists")) or bool(out_state.get("complete")), last, (int(rc) if rc is not None else None)
 
 
 def _parse_emit_seqs_arg(argv: List[str]) -> Optional[str]:
@@ -1605,11 +1651,27 @@ async def _flush_buffer(
     for sec in sections or []:
         if not isinstance(sec, dict):
             continue
+        sec_marks = set()
         for x in sec.get("mark_seqs") or []:
             try:
-                xi = int(x)
+                sec_marks.add(int(x))
             except Exception:
                 continue
+        # The prompt text prints the real seq number in front of every marked
+        # statement, in code-line order. Use that order for positional mapping,
+        # because mark_seqs may be sorted differently by scope folding.
+        ordered = []
+        for line in str(sec.get("code") or "").splitlines():
+            head = line.strip().split(" ", 1)[0]
+            try:
+                si = int(head)
+            except Exception:
+                continue
+            if si in sec_marks:
+                ordered.append(int(si))
+        if not ordered:
+            ordered = sorted(sec_marks)
+        for xi in ordered:
             if xi in prompt_marked_seen:
                 continue
             prompt_marked_seen.add(xi)
@@ -1650,6 +1712,14 @@ async def _flush_buffer(
                     out.append(real)
                 if out:
                     mapped_groups.append(out)
+            if logger is not None:
+                logger.info(
+                    "llm_groups_ordinal_mapped",
+                    prompt_index=int(llm_call_index),
+                    raw_count=int(len(flat)),
+                    mapped_count=int(sum(len(g) for g in mapped_groups)),
+                    prompt_mark_count=int(max_mark),
+                )
             return mapped_groups
         filtered_groups = []
         for g in resp_groups or []:
@@ -1670,6 +1740,14 @@ async def _flush_buffer(
                     continue
             if out:
                 filtered_groups.append(out)
+        dropped = int(len(flat) - sum(len(g) for g in filtered_groups))
+        if logger is not None and dropped > 0:
+            logger.warning(
+                "llm_groups_unmarked_dropped",
+                prompt_index=int(llm_call_index),
+                dropped=int(dropped),
+                prompt_mark_count=int(max_mark),
+            )
         return filtered_groups
 
     if logger is not None:
@@ -2263,16 +2341,21 @@ async def run_pipeline(
             if now >= scan_stale_check_next_at:
                 scan_stale_check_next_at = now + float(scan_stale_check_interval_seconds)
                 try:
-                    cur_seq = int(exit_state.get("scan_non_filtered_seen") or 0)
+                    cur_seen = int(exit_state.get("scan_non_filtered_seen") or 0)
+                    cur_processed = int(exit_state.get("scan_processed") or 0)
                 except Exception:
-                    cur_seq = None
-                if cur_seq is None:
+                    cur_seen = None
+                    cur_processed = None
+                cur_progress = None
+                if cur_seen is not None and cur_processed is not None:
+                    cur_progress = (int(cur_processed), int(cur_seen))
+                if cur_progress is None:
                     scan_stale_rounds = 0
-                elif scan_last_seq is None or int(cur_seq) != int(scan_last_seq):
+                elif scan_last_seq is None or cur_progress != scan_last_seq:
                     scan_stale_rounds = 0
                 else:
                     scan_stale_rounds += 1
-                scan_last_seq = cur_seq
+                scan_last_seq = cur_progress
                 if int(scan_stale_rounds) >= 3:
                     stop_evt.set()
                     forced_stop = True
@@ -2285,6 +2368,7 @@ async def run_pipeline(
                 reason=(forced_reason or "unknown"),
                 scan_seq=int(exit_state.get("scan_seq") or 0),
                 scan_non_filtered_seen=int(exit_state.get("scan_non_filtered_seen") or 0),
+                scan_processed=int(exit_state.get("scan_processed") or 0),
                 scan_seq_limit=int(cfg.seq_limit),
                 scan_stale_rounds=int(scan_stale_rounds),
             )
@@ -2472,6 +2556,7 @@ async def run_pipeline(
             raise RuntimeError("buffer flush ended without terminal clearable state")
         slot["sections"].clear()
         slot["buffer"].clear()
+        slot["section_keys"].clear()
         await xss_available_slots.put(slot)
 
     async def _flush_cmd_slot(slot: dict, sections: List[dict], prompt_index: int):

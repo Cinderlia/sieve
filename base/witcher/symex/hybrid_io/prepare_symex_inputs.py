@@ -4,8 +4,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+
+def _shell_export(key: str, value: object) -> str:
+    """Single-quote an env value so sourcing the generated script cannot execute it."""
+    return "export %s=%s\n" % (str(key), shlex.quote("" if value is None else str(value)))
 
 
 def parse_exports_from_fuzz_script(script_path: Path) -> Dict[str, str]:
@@ -215,9 +221,9 @@ def write_command_files(
                 val = method_v
             if (not val) and key == "REQUEST_URI":
                 val = str(env.get("SCRIPT_NAME", "") or env.get("SCRIPT_FILENAME", "") or "")
-            wf.write(f'export {key}="{val}"\n')
-        wf.write(f'export WC_TRACE_INPUT_DIR="{str(trace_input_dir or "")}"\n')
-        wf.write(f'export WC_TRACE_SESSION_CAPTURE_FILENAME="{str(trace_session_capture_filename or "")}"\n')
+            wf.write(_shell_export(key, val))
+        wf.write(_shell_export("WC_TRACE_INPUT_DIR", str(trace_input_dir or "")))
+        wf.write(_shell_export("WC_TRACE_SESSION_CAPTURE_FILENAME", str(trace_session_capture_filename or "")))
 
     with trace_sh.open("w", encoding="utf-8") as wf:
         wf.write("#!/bin/bash\n")
@@ -228,7 +234,7 @@ def write_command_files(
         wf.write('if [ -f "$SCRIPT_DIR/trace_env_exports.sh" ]; then source "$SCRIPT_DIR/trace_env_exports.sh"; fi\n')
         wf.write("export OPCODE_TRACE=trace.log\n")
         for key in wanted:
-            wf.write(f'export {key}="{env.get(key, "")}"\n')
+            wf.write(_shell_export(key, env.get(key, "")))
         wf.write('if [ -f "$PWD/trace_env_overrides.sh" ]; then source "$PWD/trace_env_overrides.sh"; fi\n')
         wf.write('{\n')
         wf.write('  echo "SEED_FILE=$SEED_FILE"\n')
