@@ -24,6 +24,16 @@ def _safe_int(value, default=None):
         return default
 
 
+def _path_signature(path: str) -> Optional[Dict[str, int]]:
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except Exception:
+        return None
+    return {"mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), "size": int(st.st_size)}
+
+
 def _load_trace_index_cache_payload(trace_index_path: str) -> Tuple[Optional[List[dict]], Dict]:
     if not os.path.exists(trace_index_path):
         return None, {}
@@ -57,11 +67,15 @@ def ensure_trace_index(
         cached_end = _safe_int(meta.get("seq_limit"), None)
         cached_trace = os.path.basename(str(meta.get("trace_path") or ""))
         cached_nodes = os.path.basename(str(meta.get("nodes_path") or ""))
+        trace_sig = _path_signature(trace_path)
+        nodes_sig = _path_signature(nodes_path)
         if (
             cached_start == start_seq
             and cached_end == end_seq
             and cached_trace == os.path.basename(trace_path)
             and cached_nodes == os.path.basename(nodes_path)
+            and meta.get("trace_sig") == trace_sig
+            and meta.get("nodes_sig") == nodes_sig
         ):
             if logger is not None:
                 logger.info(
@@ -105,6 +119,8 @@ def ensure_trace_index(
             "nodes_path": os.path.basename(nodes_path),
             "seq_start": start_seq,
             "seq_limit": end_seq,
+            "trace_sig": _path_signature(trace_path),
+            "nodes_sig": _path_signature(nodes_path),
         },
     )
     if logger is not None:

@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 from typing import Optional
@@ -101,6 +102,8 @@ def start_symex_hybrid(*, work_dir: str, config_path: str, request_data_path: st
         req,
         "--trace-timeout",
         str(int(trace_timeout)),
+        "--parent-pid",
+        str(os.getpid()),
     ]
 
     print(f"[WC] Starting symex: {' '.join(cmd)}")
@@ -116,6 +119,16 @@ def start_symex_hybrid(*, work_dir: str, config_path: str, request_data_path: st
         start_new_session=(os.name != "nt"),
     )
     return SymexHandle(proc, log_fp, log_path, stop_flag_path, None)
+
+
+def _kill_proc_group(proc, sig) -> bool:
+    """Send sig to the process group when proc is its own group leader (start_new_session)."""
+    try:
+        if os.name == "nt":
+            return False
+        return os.getpgid(proc.pid) == proc.pid and (os.killpg(proc.pid, sig) or True)
+    except Exception:
+        return False
 
 
 def stop_symex(handle: Optional[SymexHandle]) -> None:
@@ -144,7 +157,8 @@ def stop_symex(handle: Optional[SymexHandle]) -> None:
                     if handle.log_fp:
                         handle.log_fp.write("[WC] daemon_terminate pid=%s\n" % str(proc.pid))
                         handle.log_fp.flush()
-                    proc.terminate()
+                    if not _kill_proc_group(proc, signal.SIGTERM):
+                        proc.terminate()
                 except Exception:
                     pass
                 try:
@@ -154,7 +168,8 @@ def stop_symex(handle: Optional[SymexHandle]) -> None:
                         if handle.log_fp:
                             handle.log_fp.write("[WC] daemon_kill pid=%s\n" % str(proc.pid))
                             handle.log_fp.flush()
-                        proc.kill()
+                        if not _kill_proc_group(proc, signal.SIGKILL):
+                            proc.kill()
                     except Exception:
                         pass
                     try:

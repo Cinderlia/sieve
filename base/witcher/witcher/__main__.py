@@ -3,6 +3,7 @@ from .witcher import Witcher
 import argparse
 import pathlib
 import os
+import signal
 
 
 def parm_or_env(envname, argname, argdesc, parser, default=""):
@@ -11,6 +12,27 @@ def parm_or_env(envname, argname, argdesc, parser, default=""):
         parser.add_argument(f'--{argname}', help=argdesc, default=env_default if env_default is not None else default)
     else:
         parser.add_argument(argname, help=argdesc, default=env_default if env_default is not None else None)
+
+
+def _install_shutdown_signal_handlers(witcher):
+    """Make `timeout`/`docker stop`/terminal hangup go through the fuzzer's finally cleanup.
+
+    Only SIGINT was handled before; SIGTERM/SIGHUP killed Witcher outright, leaving the
+    symex daemon (started in its own session), its ast master and AFL processes behind.
+    """
+    def _on_signal(signum, _frame):
+        try:
+            witcher.kill = True
+        except Exception:
+            pass
+        print("\n[!] Received signal %s, shutting down..." % signum)
+        raise KeyboardInterrupt
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(signum, _on_signal)
+        except Exception:
+            pass
 
 
 def main():
@@ -51,6 +73,7 @@ def main():
         args.testver = "WICHR"
     print(f"Test location = {args.testloc}")
     witcher = Witcher(args)
+    _install_shutdown_signal_handlers(witcher)
     witcher.start_fuzz_campaign()
 
 

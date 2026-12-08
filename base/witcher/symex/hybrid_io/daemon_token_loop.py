@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl
 
 from common.process_kill_audit import record_process_kill
 from hybrid_io.seed_picker import list_queue_dirs, pick_preferred_seed
+from hybrid_io.trace_proc import run_trace_command
 from hybrid_io import token_pool
 
 
@@ -728,19 +729,16 @@ def _run_trace_into(
     except Exception:
         pass
     try:
-        proc = subprocess.run(
+        proc = run_trace_command(
             ["bash", trace_script, seed_path],
             cwd=inp_dir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=max(1, int(trace_timeout)),
-            check=False,
         )
     except Exception as ex:
         logger(runtime_root, "trace_fail seed=%s error=%s" % (seed_path, str(ex)))
+        return False
+    if getattr(proc, "timed_out", False):
+        logger(runtime_root, "trace_timeout seed=%s timeout_s=%s" % (seed_path, str(trace_timeout)))
         return False
     trace_path = os.path.join(inp_dir, "trace.log")
     trace_ok = False

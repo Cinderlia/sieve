@@ -535,6 +535,10 @@ def _run_hybrid_daemon(argv: List[str], cfg_path: Optional[str]) -> bool:
         raise ValueError("daemon mode requires --witcher-config or positional cfg_path")
     request_data = _parse_arg_value(argv, "--request-data") or ""
     trace_timeout = int(_parse_arg_value(argv, "--trace-timeout") or 30)
+    try:
+        parent_pid = int(_parse_arg_value(argv, "--parent-pid") or 0)
+    except Exception:
+        parent_pid = 0
     poll_sec = float(_parse_arg_value(argv, "--poll-interval") or 2.0)
 
     prep_meta = prepare_inputs(witcher_cfg, hybrid_work_dir, request_data)
@@ -620,6 +624,9 @@ def _run_hybrid_daemon(argv: List[str], cfg_path: Optional[str]) -> bool:
                 break
             if os.path.exists(stop_path):
                 _daemon_log(runtime_root, "daemon_stop flag")
+                break
+            if parent_pid > 0 and (os.getppid() == 1 or _pid_alive(parent_pid) is False):
+                _daemon_log(runtime_root, "daemon_stop parent_exit parent_pid=%s" % parent_pid)
                 break
             try:
                 now = time.time()
@@ -714,6 +721,25 @@ def _clear_output_root(output_root: str) -> None:
             continue
 
 
+def _needs_rebuild(out_path: str, input_paths) -> bool:
+    """True when out_path is missing/empty or older than any of the source files."""
+    try:
+        out_mtime = os.path.getmtime_ns(out_path)
+        if os.path.getsize(out_path) <= 0:
+            return True
+    except OSError:
+        return True
+    for path in input_paths:
+        if not path:
+            continue
+        try:
+            if os.path.getmtime_ns(path) > out_mtime:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def main():
     cfg_path = None
     argv = list(sys.argv[1:])
@@ -739,13 +765,19 @@ def main():
     stats_enabled = _load_stats_enabled(app_cfg)
     trace_edges_path = app_cfg.tmp_path("trace_edges.csv")
     trace_index_path = app_cfg.tmp_path("trace_index.json")
-    if not os.path.exists(trace_edges_path):
-        trace_edges_mod.main()
-    cfg = load_config(cfg_path)
     trace_path = app_cfg.find_input_file("trace.log")
     nodes_path = app_cfg.find_input_file("nodes.csv")
-    if not os.path.exists(trace_index_path):
-        ensure_trace_index(trace_index_path, trace_path, nodes_path, cfg.seq_limit, seq_start=cfg.seq_start)
+    edge_inputs = [
+        trace_path,
+        nodes_path,
+        app_cfg.find_input_file("cpg_edges.csv"),
+        app_cfg.find_input_file("rels.csv"),
+    ]
+    if _needs_rebuild(trace_edges_path, edge_inputs):
+        trace_edges_mod.main()
+    cfg = load_config(cfg_path)
+    # ensure_trace_index validates the cached file's signatures and only rebuilds when stale.
+    ensure_trace_index(trace_index_path, trace_path, nodes_path, cfg.seq_limit, seq_start=cfg.seq_start)
     test_mode_override = True if _parse_arg_flag(argv, "--test-mode") else None
     analyze_llm_test_mode_override = True if _parse_arg_flag(argv, "--analyze-llm-test") else None
     effective_analyze_llm_test_mode = cfg.analyze_llm_test_mode if analyze_llm_test_mode_override is None else bool(analyze_llm_test_mode_override)
