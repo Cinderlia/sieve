@@ -88,3 +88,6 @@ COPY --from=sieve/php7build /usr/local/lib/php/extensions/*/ast.so /usr/local/li
 RUN git clone https://github.com/malteskoruppa/phpjoern.git /phpjoern
 RUN sed -i 's|PHP7=/usr/bin/php|PHP7=/usr/local/bin/php|' /phpjoern/php2ast
 COPY --from=sieve/basebuild /joern /joern
+
+# S34: Python MySQL driver for db_search / DB backup (venv is created in sieve/baserun)
+RUN su sv -c "/home/sv/.virtualenvs/sieve/bin/pip install --no-cache-dir 'pymysql==1.0.2'"
