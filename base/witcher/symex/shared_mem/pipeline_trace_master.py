@@ -251,7 +251,7 @@ def _execute_analyze_job(job: Dict[str, object], logger: Optional[Logger] = None
         }
 
 
-def _handle_connection(conn, *, paths: Dict[str, str], executor, logger: Logger, metrics: Dict[str, object], state_lock) -> None:
+def _handle_connection(conn, *, paths: Dict[str, str], executor, logger: Logger, metrics: Dict[str, object], state_lock, state: Dict[str, object]) -> None:
     try:
         data = conn.recv(65536)
         req = {}
@@ -553,7 +553,7 @@ def _serve_loop(
             t = threading.Thread(
                 target=_handle_connection,
                 args=(conn,),
-                kwargs={"paths": paths, "executor": executor, "logger": logger, "metrics": metrics, "state_lock": state_lock},
+                kwargs={"paths": paths, "executor": executor, "logger": logger, "metrics": metrics, "state_lock": state_lock, "state": state},
             )
             t.daemon = True
             t.start()

@@ -568,6 +568,15 @@ def _run_hybrid_daemon(argv: List[str], cfg_path: Optional[str]) -> bool:
         )
         return True
 
+    # We hold the instance lock, so any stop.flag left over from a previous run is stale:
+    # keeping it would make this daemon exit on its very first loop iteration.
+    try:
+        if os.path.exists(stop_path):
+            os.remove(stop_path)
+            _daemon_log(runtime_root, "stale_stop_flag_removed path=%s" % stop_path)
+    except Exception:
+        pass
+
     ast_master_handle = None
     daemon = None
     stop_global_ast_master = None
