@@ -3,11 +3,15 @@ Database query execution helpers for symbolic prompt DB-assisted rounds.
 """
 
 import json
+import re
 try:
     from dataclasses import dataclass
 except Exception:
     from compat_dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence
+
+
+_PYFORMAT_PLACEHOLDER_RE = re.compile(r"%s|%\([A-Za-z_][A-Za-z0-9_]*\)s")
 
 
 @dataclass(frozen=True)
@@ -100,7 +104,7 @@ def _extract_mysql_error_code(ex: Exception) -> int:
     return 0
 
 
-def execute_database_query(query: str, cfg: DBQueryConfig, *, allow_write: bool = False) -> Dict[str, Any]:
+def execute_database_query(query: str, cfg: DBQueryConfig, *, allow_write: bool = False, params: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     sql = (query or "").strip()
     if not sql:
         return {"ok": False, "error": "empty_query", "query": "", "retryable": False}
@@ -108,6 +112,15 @@ def execute_database_query(query: str, cfg: DBQueryConfig, *, allow_write: bool 
         return {"ok": False, "error": "only_readonly_query_allowed", "query": sql, "retryable": False}
     if (cfg.engine or "").strip().lower() != "mysql":
         return {"ok": False, "error": "unsupported_engine", "engine": cfg.engine, "query": sql, "retryable": False}
+
+    if params is not None and not isinstance(params, (list, tuple)):
+        return {"ok": False, "error": "invalid_params_type", "query": sql, "retryable": False,
+                "hint": "params must be a list or tuple"}
+    if params is None and _PYFORMAT_PLACEHOLDER_RE.search(sql):
+        return {"ok": False, "error": "sql_placeholders_without_params", "query": sql,
+                "retryable": True,
+                "hint": "SQL contains %s/%(name)s placeholders but no params were provided; "
+                        "either inline literal values or supply a params list"}
 
     conn = None
     cursor = None
@@ -130,7 +143,10 @@ def execute_database_query(query: str, cfg: DBQueryConfig, *, allow_write: bool 
             autocommit=True,
         )
         cursor = conn.cursor()
-        cursor.execute(sql)
+        if params is None:
+            cursor.execute(sql)
+        else:
+            cursor.execute(sql, list(params))
         statement_type = "write" if bool(allow_write) and not _is_readonly_query(sql) else "read"
         affected_rows = int(getattr(cursor, "rowcount", 0) or 0)
         columns = []

@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from typing import Optional
+from typing import Any, List, Optional
 
 from common.app_config import build_app_name_prompt_line, load_symex_app_config
 from llm_utils import get_default_client
@@ -810,6 +810,12 @@ def parse_goal_response(response_text: str) -> SearchGoal:
     )
 
 
+def _plan_params(raw: Any) -> List[Any]:
+    if isinstance(raw, (list, tuple)):
+        return [x for x in raw]
+    return []
+
+
 def parse_phase_outcome(response_text: str, *, phase: Optional[str] = None) -> PhaseOutcome:
     """Parse a phase-round LLM output into a structured phase outcome."""
     out_phase = phase or PhaseName.SCHEMA_DISCOVERY
@@ -835,6 +841,7 @@ def parse_phase_outcome(response_text: str, *, phase: Optional[str] = None) -> P
                     purpose=str(item.get("purpose") or "").strip(),
                     phase=out_phase,
                     allow_write=bool(item.get("allow_write")),
+                    params=_plan_params(item.get("params")),
                     metadata=item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
                 )
             )
@@ -855,6 +862,7 @@ def parse_phase_outcome(response_text: str, *, phase: Optional[str] = None) -> P
                     purpose=str(item.get("purpose") or "").strip(),
                     phase=out_phase,
                     allow_write=bool(item.get("allow_write", True)),
+                    params=_plan_params(item.get("params")),
                     metadata=item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
                 )
             )

@@ -86,7 +86,12 @@ def execute_query_plan(plan: DBQueryPlan, runtime_cfg: DBSearchRuntimeConfig, *,
             allowed=False,
             audit_message=message,
         )
-    result = execute_database_query(plan.sql, runtime_cfg.db_config, allow_write=bool(plan.allow_write and phase == PhaseName.FINALIZE))
+    result = execute_database_query(
+        plan.sql,
+        runtime_cfg.db_config,
+        allow_write=bool(plan.allow_write and phase == PhaseName.FINALIZE),
+        params=list(plan.params or []) or None,
+    )
     append_jsonl_event(
         run_dir=artifact_run_dir,
         stream="db_events",
