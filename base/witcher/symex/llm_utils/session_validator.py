@@ -104,15 +104,21 @@ def validate_and_fix_php_session_text(text: str) -> SessionValidationResult:
             j, err = parse_expect(i + 1, b":")
             if err:
                 return i, None, False, "bad_string"
-            _, j2, err2 = parse_len(j)
-            if err2:
+            declared, j2, err2 = parse_len(j)
+            if err2 or declared is None or declared < 0:
                 return i, None, False, "bad_string_len"
             j3, err3 = parse_expect(j2, b':"')
             if err3:
                 return i, None, False, "bad_string_open"
-            end = data.find(b'";', j3)
-            if end < 0:
-                return i, None, False, "bad_string_close"
+            content_end = j3 + int(declared)
+            if content_end + 2 <= len(data) and data[content_end:content_end + 2] == b'";':
+                end = content_end
+            else:
+                # Declared length does not match the bytes on disk (corrupted length or
+                # stale offset): fall back to searching for the real terminator.
+                end = data.find(b'";', j3)
+                if end < 0:
+                    return i, None, False, "bad_string_close"
             content = data[j3:end]
             actual = len(content)
             fixed = b"s:" + str(actual).encode("ascii") + b':"' + content + b'";'

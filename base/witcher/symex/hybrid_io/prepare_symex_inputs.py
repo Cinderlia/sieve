@@ -5,8 +5,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from common.app_config import _default_symex_config, _merge_dict
 
 
 def _shell_export(key: str, value: object) -> str:
@@ -79,18 +82,17 @@ def ensure_dirs(work_dir: Path) -> Dict[str, Path]:
 
 
 def collect_ast_csv(ast_dir: Path, out_ast_dir: Path) -> List[str]:
+    out_ast_dir.mkdir(parents=True, exist_ok=True)
     copied = []
     for csv_path in sorted(ast_dir.glob("*.csv")):
-        copied.append(str(csv_path))
-    cpg_edges_path = ast_dir / "cpg_edges.csv"
+        dest = out_ast_dir / csv_path.name
+        shutil.copy2(str(csv_path), str(dest))
+        copied.append(str(dest))
+    cpg_edges_path = out_ast_dir / "cpg_edges.csv"
     if not cpg_edges_path.exists():
         cpg_edges_path.write_text("", encoding="utf-8")
         copied.append(str(cpg_edges_path))
     return copied
-
-
-def sync_runtime_input(dirs: Dict[str, Path], *, copied_csv_paths: List[str], cc_json_path: str = "") -> None:
-    return
 
 
 def build_trace_session_capture_filename(input_dir: str) -> str:
@@ -143,6 +145,9 @@ def write_runtime_config_json(
 ) -> None:
     cfg_path = runtime_root / "config.json"
     obj = read_json_dict(source_config_path) if isinstance(source_config_path, Path) else {}
+    # Merge built-in defaults so a partially written source config does not silently
+    # strip required keys (e.g. branch_selector/analyze concurrency) from the runtime config.
+    obj = _merge_dict(_default_symex_config(), obj)
     paths = obj.get("paths") if isinstance(obj.get("paths"), dict) else {}
     obj["paths"] = dict(paths)
     obj["paths"]["input_dir"] = "input"
@@ -337,8 +342,6 @@ def prepare_inputs(config: str, work_dir: str, request_data: str = "") -> dict:
         ast_dir=str(ast_dir),
         coverage_json_path=cc_json_src,
     )
-    sync_runtime_input(dirs, copied_csv_paths=copied_csv, cc_json_path=cc_json_src)
-
     meta = {
         "config": str(config_path),
         "runtime_config_source": str(runtime_config_source),

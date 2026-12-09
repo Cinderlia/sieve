@@ -14,6 +14,11 @@ from .models import DBQueryExecution, DBSearchState, FilteredQueryPayload
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
 
+# Generous per-query row cap for filter prompts; the filter LLM sees real data unless a
+# round is genuinely enormous. Truncation is always marked in the payload.
+_FILTER_MAX_ROWS_PER_QUERY = 200
+_FILTER_MAX_PROMPT_CHARS = 400000
+
 
 def _asyncio_run(coro):
     runner = getattr(asyncio, "run", None)
@@ -119,23 +124,39 @@ def _filter_response_has_valid_json(text: str) -> bool:
     return isinstance(obj, dict)
 
 
+def _log_filter_fallback(state: DBSearchState, reason: str) -> None:
+    """Filter failures fall back to unfiltered rows; record that loudly instead of silently."""
+    try:
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="errors",
+            payload={"kind": "db_filter_fallback_unfiltered", "reason": str(reason)},
+        )
+    except Exception:
+        pass
+
+
 def _serialize_executions(executions):
     items = []
     for execution in executions or []:
         if not isinstance(execution, DBQueryExecution):
             continue
         raw_result = execution.raw_result if isinstance(execution.raw_result, dict) else {}
-        items.append(
-            {
-                "sql": str(execution.plan.sql or ""),
-                "purpose": str(execution.plan.purpose or ""),
-                "ok": bool(raw_result.get("ok")),
-                "columns": raw_result.get("columns") if isinstance(raw_result.get("columns"), list) else [],
-                "rows": raw_result.get("rows") if isinstance(raw_result.get("rows"), list) else [],
-                "row_count": int(raw_result.get("row_count") or 0) if raw_result.get("row_count") is not None else 0,
-                "error": str(raw_result.get("error") or ""),
-            }
-        )
+        rows = raw_result.get("rows") if isinstance(raw_result.get("rows"), list) else []
+        item = {
+            "sql": str(execution.plan.sql or ""),
+            "purpose": str(execution.plan.purpose or ""),
+            "ok": bool(raw_result.get("ok")),
+            "columns": raw_result.get("columns") if isinstance(raw_result.get("columns"), list) else [],
+            "rows": rows,
+            "row_count": int(raw_result.get("row_count") or 0) if raw_result.get("row_count") is not None else 0,
+            "error": str(raw_result.get("error") or ""),
+        }
+        if len(rows) > _FILTER_MAX_ROWS_PER_QUERY:
+            item["rows"] = rows[:_FILTER_MAX_ROWS_PER_QUERY]
+            item["row_count_original"] = len(rows)
+            item["rows_truncated"] = True
+        items.append(item)
     return items
 
 
@@ -161,6 +182,24 @@ def build_filter_prompt(overall_goal: str, phase_goal: str, executions, state: D
     statements plus raw DB outputs generated in the current round.
     """
     round_items = _serialize_executions(executions)
+    prompt_blob = json.dumps(round_items, ensure_ascii=False, indent=2)
+    if len(prompt_blob) > _FILTER_MAX_PROMPT_CHARS:
+        # Keep the round answerable instead of dropping it: trim rows step by step and mark it.
+        for item in round_items:
+            rows = item.get("rows")
+            if isinstance(rows, list) and len(rows) > 50:
+                item["row_count_original"] = item.get("row_count_original") or len(rows)
+                item["rows"] = rows[:50]
+                item["rows_truncated"] = True
+        prompt_blob = json.dumps(round_items, ensure_ascii=False, indent=2)
+    if len(prompt_blob) > _FILTER_MAX_PROMPT_CHARS:
+        for item in round_items:
+            rows = item.get("rows")
+            if isinstance(rows, list) and len(rows) > 10:
+                item["row_count_original"] = item.get("row_count_original") or len(rows)
+                item["rows"] = rows[:10]
+                item["rows_truncated"] = True
+        prompt_blob = json.dumps(round_items, ensure_ascii=False, indent=2)
     lines = []
     lines.append("You are a database query result filter.")
     lines.append("Your task is to filter relevant and useful information from the current round of database query results, based on the overall goal and the current round goal.")
@@ -177,7 +216,7 @@ def build_filter_prompt(overall_goal: str, phase_goal: str, executions, state: D
     lines.append(str(phase_goal or "<EMPTY_PHASE_GOAL>"))
     lines.append("")
     lines.append("Current round SQL statements and raw database responses:")
-    lines.append(json.dumps(round_items, ensure_ascii=False, indent=2))
+    lines.append(prompt_blob)
     lines.append("")
     lines.append("Please output JSON in the following format:")
     lines.append("{")
@@ -327,6 +366,7 @@ def run_llm_memory_filter(overall_goal: str, phase_goal: str, payloads, state: D
     except Exception:
         obj = None
     if not isinstance(obj, dict):
+        _log_filter_fallback(state, "memory_filter_response_invalid")
         return _fallback_memory_payload(overall_goal, phase_goal, payloads)
     query_result_pairs = []
     for item in (obj.get("query_result_pairs") or []):
@@ -365,6 +405,7 @@ def run_llm_result_filter(overall_goal: str, phase_goal: str, executions, state:
     except Exception:
         obj = None
     if not isinstance(obj, dict):
+        _log_filter_fallback(state, "filter_response_invalid")
         return _fallback_filtered_payload(overall_goal, phase_goal, executions)
     phase = ""
     for execution in executions or []:
@@ -378,6 +419,7 @@ def run_llm_result_filter(overall_goal: str, phase_goal: str, executions, state:
         if len(query_result_pairs) >= 10:
             break
     if not query_result_pairs:
+        _log_filter_fallback(state, "filter_response_empty")
         return _fallback_filtered_payload(overall_goal, phase_goal, executions)
     return FilteredQueryPayload(
         phase=phase,

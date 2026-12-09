@@ -358,8 +358,13 @@ def _daemon_log(runtime_root: str, msg: str) -> None:
         path = os.path.join(meta_dir, "daemon.log")
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         line = "[%s] %s\n" % (ts, str(msg))
-        # with open(path, "a+", encoding="utf-8") as f:
-        #     f.write(line)
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 4 * 1024 * 1024:
+                os.replace(path, path + ".1")
+        except Exception:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
     except Exception:
         return
 
@@ -541,13 +546,27 @@ def _run_hybrid_daemon(argv: List[str], cfg_path: Optional[str]) -> bool:
         parent_pid = 0
     poll_sec = float(_parse_arg_value(argv, "--poll-interval") or 2.0)
 
+    # Acquire the instance lock before prepare_inputs: ensure_dirs rewrites input files and
+    # a second instance would trample a running daemon's in-flight test state.
+    runtime_root_guess = os.path.join(os.path.abspath(hybrid_work_dir), "symex_runtime")
+    try:
+        os.makedirs(os.path.join(runtime_root_guess, "meta"), exist_ok=True)
+    except Exception:
+        pass
+    state = {"stop": False}
+    _install_stop_handlers(state)
+    instance = _try_acquire_daemon_instance(runtime_root_guess)
+    if not bool(instance.get("acquired")):
+        _daemon_log(
+            runtime_root_guess,
+            "daemon_start_skipped_existing_instance lock_path=%s holder_pid=%s"
+            % (str(instance.get("path") or ""), str(instance.get("holder_pid") or "")),
+        )
+        return True
     prep_meta = prepare_inputs(witcher_cfg, hybrid_work_dir, request_data)
     runtime_root = prep_meta.get("runtime_dirs", {}).get("root", "")
     if not runtime_root:
         raise ValueError("prepare_inputs did not return runtime root path")
-
-    state = {"stop": False}
-    _install_stop_handlers(state)
 
     try:
         os.chdir(runtime_root)
@@ -563,14 +582,6 @@ def _run_hybrid_daemon(argv: List[str], cfg_path: Optional[str]) -> bool:
     _daemon_log(runtime_root, "daemon_start work_dir=%s witcher_cfg=%s symex_cfg=%s poll=%s trace_timeout=%s" % (hybrid_work_dir, witcher_cfg, str(symex_cfg or ""), str(poll_sec), str(trace_timeout)))
     _daemon_log(runtime_root, "stop_flag=%s" % stop_path)
     _cleanup_runtime_dirs(runtime_root)
-    instance = _try_acquire_daemon_instance(runtime_root)
-    if not bool(instance.get("acquired")):
-        _daemon_log(
-            runtime_root,
-            "daemon_start_skipped_existing_instance lock_path=%s holder_pid=%s"
-            % (str(instance.get("path") or ""), str(instance.get("holder_pid") or "")),
-        )
-        return True
 
     # We hold the instance lock, so any stop.flag left over from a previous run is stale:
     # keeping it would make this daemon exit on its very first loop iteration.

@@ -1,4 +1,5 @@
 import gzip
+import itertools
 import json
 import os
 import time
@@ -39,21 +40,43 @@ def _read_json(path: str) -> Dict[str, object]:
     return obj if isinstance(obj, dict) else {}
 
 
+_TMP_SEQ = itertools.count()
+
+
+def _tmp_path(path: str) -> str:
+    """Unique temp name so concurrent writers cannot clobber each other's file."""
+    return "%s.tmp.%d.%d.%d" % (path, os.getpid(), int(time.time() * 1000), next(_TMP_SEQ))
+
+
 def _write_json(path: str, obj: Dict[str, object]) -> str:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    tmp = _tmp_path(path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
     return path
 
 
 def _write_json_gz(path: str, obj: Dict[str, object]) -> str:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=6) as f:
-        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(tmp, path)
+    tmp = _tmp_path(path)
+    try:
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=6) as f:
+            json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
     return path
 
 

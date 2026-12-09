@@ -1055,6 +1055,16 @@ class HybridTokenDaemon:
             seeds, new_last = _list_new_seeds(qd, last_id)
             if int(new_last) > int(last_id):
                 self._queue_last_id[qd] = int(new_last)
+            if last_id < 0 and len(seeds) > 2000:
+                # Fresh daemon on a pre-populated queue: the oldest backlog would swamp the
+                # heap and the run. Keep the newest 2000 seeds and say so in the log.
+                skipped = len(seeds) - 2000
+                seeds = seeds[-2000:]
+                self.logger(
+                    self.runtime_root,
+                    "daemon_backlog_scan_capped skipped=%s kept=%s queue=%s"
+                    % (str(skipped), str(len(seeds)), str(qd)),
+                )
             for sid, path, mt in seeds:
                 key = (str(qd), int(sid))
                 if key in self._enqueued_seed_keys:
@@ -1074,6 +1084,18 @@ class HybridTokenDaemon:
                 div_score = int(max(0.0, min(1.0, float(div))) * 10000.0)
                 pri = (-int(extsync_pri), -int(div_score), -float(mt), -int(sid))
                 heapq.heappush(self._seed_heap, (pri, str(path), str(qd), int(sid), int(sig_i)))
+
+    def _save_seen_hashes_throttled(self, *, force: bool = False) -> None:
+        # Rewriting the whole seen-hash blob on every spawn/shutdown is O(n) per tick
+        # and shows up as daemon I/O overhead on large campaigns.
+        now = time.time()
+        if not force and now - float(getattr(self, "_seen_hashes_last_save", 0.0)) < 30.0:
+            return
+        try:
+            _save_seen_hashes(self.runtime_root, self.seen_hashes)
+            self._seen_hashes_last_save = now
+        except Exception:
+            pass
 
     def reap(self) -> None:
         alive = []
@@ -1274,7 +1296,7 @@ class HybridTokenDaemon:
             )
             self.running.append(p)
             self.seen_hashes.add(seed_dedupe_hash)
-            _save_seen_hashes(self.runtime_root, self.seen_hashes)
+            self._save_seen_hashes_throttled()
             self.logger(self.runtime_root, "branch_selector_start pid=%s run_dir=%s seed=%s" % (str(p.pid), run_dir, seed_path))
         except Exception:
             if not spawned:
@@ -1359,4 +1381,4 @@ class HybridTokenDaemon:
             _ensure_branch_selector_token_released(self.meta_dir, p, self.runtime_root, self.logger)
             _close_process_logs(p)
         self.running = []
-        _save_seen_hashes(self.runtime_root, self.seen_hashes)
+        self._save_seen_hashes_throttled(force=True)

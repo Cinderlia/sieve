@@ -84,31 +84,65 @@ def _pid_alive(pid: int) -> Optional[bool]:
         return None
 
 
+_LOCK_STALE_AGE_SEC = 5.0
+
+
+def _break_lock(lock_path: str) -> None:
+    """Atomically move a dead lock aside, then delete it.
+
+    Renaming is the atomic step: two waiters racing here can only have one winner,
+    so a fresh lock directory can never be removed underneath its new holder.
+    """
+    stale = "%s.stale.%d.%d" % (lock_path, os.getpid(), int(time.time() * 1000))
+    try:
+        os.rename(lock_path, stale)
+    except Exception:
+        return
+    shutil.rmtree(stale, ignore_errors=True)
+
+
+def _lock_age(lock_path: str) -> Optional[float]:
+    try:
+        return time.time() - os.path.getmtime(lock_path)
+    except Exception:
+        return None
+
+
 def _acquire_lock(lock_dir: str, *, timeout_sec: float = 10.0) -> bool:
     lock_path = os.path.abspath(lock_dir or "")
     if not lock_path:
         return False
     deadline = time.time() + max(float(timeout_sec), 0.1)
+    holder_path = os.path.join(lock_path, "holder.json")
     while time.time() < deadline:
         try:
             os.makedirs(lock_path)
+        except FileExistsError:
+            holder = _read_json(holder_path)
+            holder_pid = _safe_int(holder.get("pid"), 0)
+            if holder_pid > 0:
+                if _pid_alive(holder_pid) is False:
+                    _break_lock(lock_path)
+            else:
+                # mkdir happened but holder.json was never published (crashed holder).
+                age = _lock_age(lock_path)
+                if age is not None and age > _LOCK_STALE_AGE_SEC:
+                    _break_lock(lock_path)
+            time.sleep(0.1)
+            continue
+        except Exception:
+            time.sleep(0.1)
+            continue
+        try:
             _atomic_write_json(
-                os.path.join(lock_path, "holder.json"),
+                holder_path,
                 {"pid": int(os.getpid()), "acquired_at": int(time.time())},
             )
             return True
-        except FileExistsError:
-            holder = _read_json(os.path.join(lock_path, "holder.json"))
-            holder_pid = _safe_int(holder.get("pid"), 0)
-            if holder_pid > 0 and _pid_alive(holder_pid) is False:
-                try:
-                    shutil.rmtree(lock_path)
-                    continue
-                except Exception:
-                    pass
         except Exception:
-            pass
-        time.sleep(0.1)
+            # We cannot prove ownership without the holder record; drop the dir we just made.
+            shutil.rmtree(lock_path, ignore_errors=True)
+            time.sleep(0.1)
     return False
 
 
@@ -117,6 +151,9 @@ def _release_lock(lock_dir: str) -> None:
     if not lock_path:
         return
     try:
+        holder = _read_json(os.path.join(lock_path, "holder.json"))
+        if _safe_int(holder.get("pid"), 0) not in (0, int(os.getpid())):
+            return
         if os.path.isdir(lock_path):
             shutil.rmtree(lock_path)
     except Exception:
