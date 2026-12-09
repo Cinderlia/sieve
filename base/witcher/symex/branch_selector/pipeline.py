@@ -1083,6 +1083,23 @@ def _iter_if_switch_sections(
         sig_items.sort()
         sig = tuple(sig_items) if sig_items else None
         yield {"seq": int(seq_i), "lines": lines, "sig": sig, "scope_seqs": list(rel_seqs or [])}
+_ANALYZE_TOKEN_WAIT_SECONDS = 1800.0
+
+
+def _release_analyze_token(pool_dir, logger, seq) -> None:
+    if not pool_dir:
+        return
+    try:
+        from hybrid_io.token_pool import release
+        release(pool_dir, kind="analyze")
+    except Exception:
+        if logger is not None:
+            try:
+                logger.warning("analyze_token_release_failed", seq=int(seq), pool_dir=str(pool_dir))
+            except Exception:
+                pass
+
+
 async def _run_analyze_seq(
     seq: int,
     *,
@@ -1094,9 +1111,18 @@ async def _run_analyze_seq(
     restart_timeout_sec: float = 20.0,
     logger: Optional[Logger] = None,
 ):
+    """Acquire an analyze token, run one seq, and always hand the token back.
+
+    S13: the old code released the token only when ``worker_ok`` was true, so
+    any exception in the pipeline_trace_worker branch (or a failed submit) leaked
+    it; once the pool hit zero, S10 made every later seq wait forever. Ownership
+    now lives here: released in ``finally`` unless the legacy subprocess took the
+    token over (``token_state["transferred"]``).
+    """
     async with sem:
         pool_dir = _token_pool_dir()
-        release_token_here = False
+        token_state = {"transferred": False}
+        acquired = False
         if pool_dir:
             loop = _get_running_loop()
             try:
@@ -1104,344 +1130,393 @@ async def _run_analyze_seq(
             except Exception:
                 acquire_with_wait = None
             if acquire_with_wait is not None:
-                await loop.run_in_executor(None, lambda: acquire_with_wait(pool_dir, kind="analyze", wait_no_token_seconds=10))
-                release_token_here = True
-
-        trace_master_sock = (os.environ.get("SYMEX_PIPELINE_TRACE_MASTER_SOCK") or "").strip()
-        shared_mode = (os.environ.get("SYMEX_SHARED_MODE") or "").strip()
-        shared_enabled = bool((os.environ.get("SYMEX_SHARED_MEMORY_ENABLED") or "").strip() in ("1", "true", "TRUE", "yes", "on"))
-        if shared_enabled and shared_mode == "master_worker" and not trace_master_sock:
-            _request_pipeline_trace_master_restart("trace_master_socket_missing", logger=logger)
-            if not await _wait_pipeline_trace_master_ready(timeout_sec=restart_timeout_sec, logger=logger):
-                raise RuntimeError("pipeline trace master missing for seq %d" % int(seq))
-            trace_master_sock = (os.environ.get("SYMEX_PIPELINE_TRACE_MASTER_SOCK") or "").strip()
-            if not trace_master_sock:
-                raise RuntimeError("pipeline trace master restart did not publish socket for seq %d" % int(seq))
-        if trace_master_sock:
-            try:
-                from shared_mem.pipeline_trace_master import submit_pipeline_trace_job
-            except Exception:
-                submit_pipeline_trace_job = None
-            if submit_pipeline_trace_job is not None:
-                if logger is not None:
-                    logger.info("analyze_path_selected", seq=int(seq), path="pipeline_trace_worker", socket_path=trace_master_sock)
-                    logger.info("analyze_worker_submit_start", seq=int(seq), socket_path=trace_master_sock)
-                worker_ok = False
                 try:
-                    loop = _get_running_loop()
-                    for attempt in range(2):
-                        current_sock = (os.environ.get("SYMEX_PIPELINE_TRACE_MASTER_SOCK") or trace_master_sock or "").strip()
-                        result = await loop.run_in_executor(
-                            None,
-                            lambda sock=current_sock: submit_pipeline_trace_job(
-                                socket_path=sock,
-                                seq=int(seq),
-                                llm_test_mode=bool(llm_test_mode),
-                                sql_mode=bool(sql_mode),
-                                xss_mode=bool(xss_mode),
-                                cmd_mode=bool(cmd_mode),
-                            ),
-                        )
-                        if isinstance(result, dict) and result.get("ok") is True:
-                            worker_ok = True
-                            if logger is not None:
-                                event_name = "analyze_worker_submit_done" if attempt == 0 else "analyze_worker_submit_done_after_restart"
-                                artifact_info = result.get("artifacts") if isinstance(result.get("artifacts"), dict) else {}
-                                logger.info(
-                                    event_name,
-                                    seq=int(seq),
-                                    socket_path=current_sock,
-                                    analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
-                                    heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
-                                    heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
-                                    heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
-                                )
-                                if not bool(artifact_info.get("analysis_output_exists")):
-                                    inference = _probe_analyze_liveness(
-                                        run_root=os.getcwd(),
-                                        seq=int(seq),
-                                        socket_path=current_sock,
-                                        stale_after_sec=25.0,
-                                    )
-                                    _write_parent_exit_observation(
-                                        run_root=os.getcwd(),
-                                        seq=int(seq),
-                                        phase="worker_done_without_output",
-                                        rc=0,
-                                        artifact_info=artifact_info,
-                                        note="pipeline trace worker returned ok but analysis output is missing",
-                                        inference=inference,
-                                    )
-                            return
-                        if logger is not None:
-                            artifact_info = result.get("artifacts") if isinstance((result or {}).get("artifacts"), dict) else {}
+                    await loop.run_in_executor(
+                        None,
+                        lambda: acquire_with_wait(
+                            pool_dir,
+                            kind="analyze",
+                            wait_no_token_seconds=_ANALYZE_TOKEN_WAIT_SECONDS,
+                        ),
+                    )
+                    acquired = True
+                except Exception as ex:
+                    if logger is not None:
+                        try:
                             logger.warning(
-                                "analyze_worker_submit_failed",
+                                "analyze_token_acquire_timeout",
+                                seq=int(seq),
+                                pool_dir=str(pool_dir),
+                                wait_seconds=_ANALYZE_TOKEN_WAIT_SECONDS,
+                                error=str(ex),
+                                error_type=type(ex).__name__,
+                            )
+                        except Exception:
+                            pass
+                    return
+        try:
+            return await _run_analyze_seq_impl(
+                seq,
+                llm_test_mode=llm_test_mode,
+                sql_mode=sql_mode,
+                xss_mode=xss_mode,
+                cmd_mode=cmd_mode,
+                restart_timeout_sec=restart_timeout_sec,
+                logger=logger,
+                token_state=token_state,
+            )
+        finally:
+            if acquired and not token_state.get("transferred"):
+                _release_analyze_token(pool_dir, logger, int(seq))
+
+
+async def _run_analyze_seq_impl(
+    seq: int,
+    *,
+    llm_test_mode: bool,
+    sql_mode: bool,
+    xss_mode: bool,
+    cmd_mode: bool,
+    restart_timeout_sec: float = 20.0,
+    logger: Optional[Logger] = None,
+    token_state: Optional[dict] = None,
+):
+    token_state = token_state if isinstance(token_state, dict) else {}
+    pool_dir = _token_pool_dir()
+    trace_master_sock = (os.environ.get("SYMEX_PIPELINE_TRACE_MASTER_SOCK") or "").strip()
+    shared_mode = (os.environ.get("SYMEX_SHARED_MODE") or "").strip()
+    shared_enabled = bool((os.environ.get("SYMEX_SHARED_MEMORY_ENABLED") or "").strip() in ("1", "true", "TRUE", "yes", "on"))
+    if shared_enabled and shared_mode == "master_worker" and not trace_master_sock:
+        _request_pipeline_trace_master_restart("trace_master_socket_missing", logger=logger)
+        if not await _wait_pipeline_trace_master_ready(timeout_sec=restart_timeout_sec, logger=logger):
+            raise RuntimeError("pipeline trace master missing for seq %d" % int(seq))
+        trace_master_sock = (os.environ.get("SYMEX_PIPELINE_TRACE_MASTER_SOCK") or "").strip()
+        if not trace_master_sock:
+            raise RuntimeError("pipeline trace master restart did not publish socket for seq %d" % int(seq))
+    if trace_master_sock:
+        try:
+            from shared_mem.pipeline_trace_master import submit_pipeline_trace_job
+        except Exception:
+            submit_pipeline_trace_job = None
+        if submit_pipeline_trace_job is not None:
+            if logger is not None:
+                logger.info("analyze_path_selected", seq=int(seq), path="pipeline_trace_worker", socket_path=trace_master_sock)
+                logger.info("analyze_worker_submit_start", seq=int(seq), socket_path=trace_master_sock)
+            worker_ok = False
+            try:
+                loop = _get_running_loop()
+                for attempt in range(2):
+                    current_sock = (os.environ.get("SYMEX_PIPELINE_TRACE_MASTER_SOCK") or trace_master_sock or "").strip()
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda sock=current_sock: submit_pipeline_trace_job(
+                            socket_path=sock,
+                            seq=int(seq),
+                            llm_test_mode=bool(llm_test_mode),
+                            sql_mode=bool(sql_mode),
+                            xss_mode=bool(xss_mode),
+                            cmd_mode=bool(cmd_mode),
+                        ),
+                    )
+                    if isinstance(result, dict) and result.get("ok") is True:
+                        worker_ok = True
+                        if logger is not None:
+                            event_name = "analyze_worker_submit_done" if attempt == 0 else "analyze_worker_submit_done_after_restart"
+                            artifact_info = result.get("artifacts") if isinstance(result.get("artifacts"), dict) else {}
+                            logger.info(
+                                event_name,
                                 seq=int(seq),
                                 socket_path=current_sock,
-                                error=((result or {}).get("error") if isinstance(result, dict) else "empty_response"),
-                                attempt=int(attempt + 1),
                                 analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
                                 heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
                                 heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
                                 heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
                             )
-                        error_text = str(((result or {}).get("error") if isinstance(result, dict) else "empty_response") or "")
-                        artifact_info = _wait_artifacts = await _wait_for_live_heartbeat_or_output(
-                            run_root=os.getcwd(),
-                            seq=int(seq),
-                            wait_sec=5.0,
-                            stale_after_sec=25.0,
-                        )
-                        inference = _probe_analyze_liveness(
-                            run_root=os.getcwd(),
-                            seq=int(seq),
-                            socket_path=current_sock,
-                            stale_after_sec=25.0,
-                        )
-                        _wait_hb_pid = int(_wait_artifacts.get("heartbeat_pid") or 0)
-                        _wait_hb_pid_alive = _pid_alive(_wait_hb_pid) if _wait_hb_pid > 0 else None
-                        if error_text == "empty_response" and (
-                            bool(_wait_artifacts.get("analysis_output_exists"))
-                            or _heartbeat_is_fresh(_wait_artifacts, stale_after_sec=25.0)
-                        ) and _wait_hb_pid_alive is not False:
-                            if logger is not None:
-                                logger.warning(
-                                    "analyze_worker_restart_skipped_live_heartbeat",
+                            if not bool(artifact_info.get("analysis_output_exists")):
+                                inference = _probe_analyze_liveness(
+                                    run_root=os.getcwd(),
                                     seq=int(seq),
                                     socket_path=current_sock,
-                                    analysis_output_exists=bool(_wait_artifacts.get("analysis_output_exists")),
-                                    heartbeat_status_exists=bool(_wait_artifacts.get("heartbeat_status_exists")),
-                                    heartbeat_stage=str(_wait_artifacts.get("heartbeat_stage") or ""),
-                                    heartbeat_status=str(_wait_artifacts.get("heartbeat_status") or ""),
-                                    heartbeat_pid=int(_wait_artifacts.get("heartbeat_pid") or 0),
-                                    heartbeat_pid_alive=_wait_hb_pid_alive,
+                                    stale_after_sec=25.0,
                                 )
-                            _write_parent_exit_observation(
-                                run_root=os.getcwd(),
+                                _write_parent_exit_observation(
+                                    run_root=os.getcwd(),
+                                    seq=int(seq),
+                                    phase="worker_done_without_output",
+                                    rc=0,
+                                    artifact_info=artifact_info,
+                                    note="pipeline trace worker returned ok but analysis output is missing",
+                                    inference=inference,
+                                )
+                        return
+                    if logger is not None:
+                        artifact_info = result.get("artifacts") if isinstance((result or {}).get("artifacts"), dict) else {}
+                        logger.warning(
+                            "analyze_worker_submit_failed",
+                            seq=int(seq),
+                            socket_path=current_sock,
+                            error=((result or {}).get("error") if isinstance(result, dict) else "empty_response"),
+                            attempt=int(attempt + 1),
+                            analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
+                            heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
+                            heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
+                            heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
+                        )
+                    error_text = str(((result or {}).get("error") if isinstance(result, dict) else "empty_response") or "")
+                    artifact_info = _wait_artifacts = await _wait_for_live_heartbeat_or_output(
+                        run_root=os.getcwd(),
+                        seq=int(seq),
+                        wait_sec=5.0,
+                        stale_after_sec=25.0,
+                    )
+                    inference = _probe_analyze_liveness(
+                        run_root=os.getcwd(),
+                        seq=int(seq),
+                        socket_path=current_sock,
+                        stale_after_sec=25.0,
+                    )
+                    _wait_hb_pid = int(_wait_artifacts.get("heartbeat_pid") or 0)
+                    _wait_hb_pid_alive = _pid_alive(_wait_hb_pid) if _wait_hb_pid > 0 else None
+                    if error_text == "empty_response" and (
+                        bool(_wait_artifacts.get("analysis_output_exists"))
+                        or _heartbeat_is_fresh(_wait_artifacts, stale_after_sec=25.0)
+                    ) and _wait_hb_pid_alive is not False:
+                        if logger is not None:
+                            logger.warning(
+                                "analyze_worker_restart_skipped_live_heartbeat",
                                 seq=int(seq),
-                                phase="worker_submit_response_lost_but_alive",
-                                rc=None,
-                                artifact_info=_wait_artifacts,
-                                note="empty_response but heartbeat/output is still alive; skip restart",
-                                inference=inference,
+                                socket_path=current_sock,
+                                analysis_output_exists=bool(_wait_artifacts.get("analysis_output_exists")),
+                                heartbeat_status_exists=bool(_wait_artifacts.get("heartbeat_status_exists")),
+                                heartbeat_stage=str(_wait_artifacts.get("heartbeat_stage") or ""),
+                                heartbeat_status=str(_wait_artifacts.get("heartbeat_status") or ""),
+                                heartbeat_pid=int(_wait_artifacts.get("heartbeat_pid") or 0),
+                                heartbeat_pid_alive=_wait_hb_pid_alive,
                             )
-                            worker_ok = True
-                            return
                         _write_parent_exit_observation(
                             run_root=os.getcwd(),
                             seq=int(seq),
-                            phase="worker_submit_failed",
+                            phase="worker_submit_response_lost_but_alive",
                             rc=None,
                             artifact_info=_wait_artifacts,
-                            note=error_text,
+                            note="empty_response but heartbeat/output is still alive; skip restart",
                             inference=inference,
                         )
-                        if not (shared_enabled and shared_mode == "master_worker" and attempt == 0):
-                            break
-                        if not _submit_error_is_infra(error_text):
-                            if logger is not None:
-                                logger.warning(
-                                    "analyze_worker_submit_job_error_no_restart",
-                                    seq=int(seq),
-                                    attempt=int(attempt + 1),
-                                    error=error_text,
-                                )
-                            _update_pipeline_trace_master_fallback_state(
-                                seq=int(seq),
-                                reason="job_error:%s" % error_text,
-                            )
-                            return
-                        _request_pipeline_trace_master_restart(
-                            "submit_failed:%s" % error_text,
-                            logger=logger,
-                        )
-                        if not await _wait_pipeline_trace_master_ready(timeout_sec=restart_timeout_sec, logger=logger):
-                            raise RuntimeError("pipeline trace master unavailable for seq %d" % int(seq))
-                    if shared_enabled and shared_mode == "master_worker":
-                        raise RuntimeError("pipeline trace master unavailable for seq %d" % int(seq))
-                    _update_pipeline_trace_master_fallback_state(
+                        worker_ok = True
+                        return
+                    _write_parent_exit_observation(
+                        run_root=os.getcwd(),
                         seq=int(seq),
-                        reason=((result or {}).get("error") if isinstance(result, dict) else "empty_response"),
+                        phase="worker_submit_failed",
+                        rc=None,
+                        artifact_info=_wait_artifacts,
+                        note=error_text,
+                        inference=inference,
                     )
-                finally:
-                    if worker_ok and release_token_here and pool_dir:
-                        try:
-                            from hybrid_io.token_pool import release
-                            release(pool_dir, kind="analyze")
-                        except Exception:
-                            pass
-        script_path = os.path.join(_ROOT, "analyze_if_line.py")
-        if not os.path.isfile(script_path):
-            script_path = os.path.join(os.getcwd(), "analyze_if_line.py")
-        args = [sys.executable, script_path, str(int(seq))]
-        args.extend(["--debug", "--prompt"])
-        if not llm_test_mode:
-            args.append("--llm")
-        if sql_mode:
-            args.append("--sql")
-        elif xss_mode:
-            args.append("--xss")
-        elif cmd_mode:
-            args.append("--cmd")
-        proc = None
-        try:
-            env = None
-            if pool_dir:
-                env = dict(os.environ)
-                env["WC_TOKEN_POOL_DIR"] = pool_dir
-                env["WC_TOKEN_KIND"] = "analyze"
-            if logger is not None:
-                logger.info("analyze_path_selected", seq=int(seq), path="legacy_subprocess")
-                logger.info("analyze_if_line_spawn_start", seq=int(seq))
-                if trace_master_sock:
-                    logger.info("analyze_if_line_spawn_fallback", seq=int(seq), socket_path=trace_master_sock)
+                    if not (shared_enabled and shared_mode == "master_worker" and attempt == 0):
+                        break
+                    if not _submit_error_is_infra(error_text):
+                        if logger is not None:
+                            logger.warning(
+                                "analyze_worker_submit_job_error_no_restart",
+                                seq=int(seq),
+                                attempt=int(attempt + 1),
+                                error=error_text,
+                            )
+                        _update_pipeline_trace_master_fallback_state(
+                            seq=int(seq),
+                            reason="job_error:%s" % error_text,
+                        )
+                        return
+                    _request_pipeline_trace_master_restart(
+                        "submit_failed:%s" % error_text,
+                        logger=logger,
+                    )
+                    if not await _wait_pipeline_trace_master_ready(timeout_sec=restart_timeout_sec, logger=logger):
+                        raise RuntimeError("pipeline trace master unavailable for seq %d" % int(seq))
+                if shared_enabled and shared_mode == "master_worker":
+                    raise RuntimeError("pipeline trace master unavailable for seq %d" % int(seq))
+                _update_pipeline_trace_master_fallback_state(
+                    seq=int(seq),
+                    reason=((result or {}).get("error") if isinstance(result, dict) else "empty_response"),
+                )
+            finally:
+                # Token is owned by _run_analyze_seq and released there.
+                pass
+    script_path = os.path.join(_ROOT, "analyze_if_line.py")
+    if not os.path.isfile(script_path):
+        script_path = os.path.join(os.getcwd(), "analyze_if_line.py")
+    args = [sys.executable, script_path, str(int(seq))]
+    args.extend(["--debug", "--prompt"])
+    if not llm_test_mode:
+        args.append("--llm")
+    if sql_mode:
+        args.append("--sql")
+    elif xss_mode:
+        args.append("--xss")
+    elif cmd_mode:
+        args.append("--cmd")
+    proc = None
+    try:
+        env = None
+        if pool_dir:
+            env = dict(os.environ)
+            env["WC_TOKEN_POOL_DIR"] = pool_dir
+            env["WC_TOKEN_KIND"] = "analyze"
+        if logger is not None:
+            logger.info("analyze_path_selected", seq=int(seq), path="legacy_subprocess")
+            logger.info("analyze_if_line_spawn_start", seq=int(seq))
+            if trace_master_sock:
+                logger.info("analyze_if_line_spawn_fallback", seq=int(seq), socket_path=trace_master_sock)
 
-            meta_dir = os.path.join(os.getcwd(), "meta")
+        meta_dir = os.path.join(os.getcwd(), "meta")
+        try:
+            os.makedirs(meta_dir, exist_ok=True)
+        except Exception:
+            pass
+        out_fp = open(os.path.join(meta_dir, "analyze_%d.out" % int(seq)), "ab")
+        err_fp = open(os.path.join(meta_dir, "analyze_%d.err" % int(seq)), "ab")
+        try:
+            proc = await asyncio.create_subprocess_exec(*args, stdout=out_fp, stderr=err_fp, env=env)
+        finally:
             try:
-                os.makedirs(meta_dir, exist_ok=True)
+                out_fp.close()
             except Exception:
                 pass
-            out_fp = open(os.path.join(meta_dir, "analyze_%d.out" % int(seq)), "ab")
-            err_fp = open(os.path.join(meta_dir, "analyze_%d.err" % int(seq)), "ab")
             try:
-                proc = await asyncio.create_subprocess_exec(*args, stdout=out_fp, stderr=err_fp, env=env)
-            finally:
-                try:
-                    out_fp.close()
-                except Exception:
-                    pass
-                try:
-                    err_fp.close()
-                except Exception:
-                    pass
-            if logger is not None:
-                logger.info(
-                    "analyze_if_line_spawned",
-                    seq=int(seq),
-                    pid=int(proc.pid),
-                    stdout_path=os.path.join(meta_dir, "analyze_%d.out" % int(seq)),
-                    stderr_path=os.path.join(meta_dir, "analyze_%d.err" % int(seq)),
-                )
-            _write_parent_exit_observation(
-                run_root=os.getcwd(),
-                seq=int(seq),
-                phase="process_spawned",
-                rc=None,
-                artifact_info=_collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq)),
-                note="legacy analyze subprocess spawned",
-                inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
-                child_pid=int(proc.pid),
-                child_alive=True,
-                child_status="spawned",
-            )
-            _track_task(
-                _PENDING_TASKS,
-                asyncio.create_task(_monitor_analyze_process(run_root=os.getcwd(), seq=int(seq), proc=proc, poll_sec=0.5)),
-                logger=logger,
-                event="analyze_process_monitor_started",
+                err_fp.close()
+            except Exception:
+                pass
+        try:
+            # The child now owns the token (WC_TOKEN_POOL_DIR/KIND in env) and
+            # releases it on exit (S13).
+            token_state["transferred"] = True
+        except Exception:
+            pass
+        if logger is not None:
+            logger.info(
+                "analyze_if_line_spawned",
                 seq=int(seq),
                 pid=int(proc.pid),
+                stdout_path=os.path.join(meta_dir, "analyze_%d.out" % int(seq)),
+                stderr_path=os.path.join(meta_dir, "analyze_%d.err" % int(seq)),
             )
-            startup_ok, artifact_info, early_rc = await _wait_for_analyze_startup(run_root=os.getcwd(), seq=int(seq), proc=proc, timeout_sec=3.0)
-            if logger is not None:
-                if startup_ok:
-                    logger.info(
-                        "analyze_if_line_startup_ok",
-                        seq=int(seq),
-                        pid=int(proc.pid),
-                        analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
-                        heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
-                        heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
-                        heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
-                    )
-                else:
-                    logger.warning(
-                        "analyze_if_line_startup_missing_artifacts",
-                        seq=int(seq),
-                        pid=int(proc.pid),
-                        rc=(int(early_rc) if early_rc is not None else None),
-                        signal_name=_signal_name_from_return_code(early_rc),
-                        analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
-                        heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
-                        seq_root_exists=bool(artifact_info.get("seq_root_exists")),
-                        logs_dir_exists=bool(artifact_info.get("logs_dir_exists")),
-                    )
+        _write_parent_exit_observation(
+            run_root=os.getcwd(),
+            seq=int(seq),
+            phase="process_spawned",
+            rc=None,
+            artifact_info=_collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq)),
+            note="legacy analyze subprocess spawned",
+            inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
+            child_pid=int(proc.pid),
+            child_alive=True,
+            child_status="spawned",
+        )
+        _track_task(
+            _PENDING_TASKS,
+            asyncio.create_task(_monitor_analyze_process(run_root=os.getcwd(), seq=int(seq), proc=proc, poll_sec=0.5)),
+            logger=logger,
+            event="analyze_process_monitor_started",
+            seq=int(seq),
+            pid=int(proc.pid),
+        )
+        startup_ok, artifact_info, early_rc = await _wait_for_analyze_startup(run_root=os.getcwd(), seq=int(seq), proc=proc, timeout_sec=3.0)
+        if logger is not None:
+            if startup_ok:
+                logger.info(
+                    "analyze_if_line_startup_ok",
+                    seq=int(seq),
+                    pid=int(proc.pid),
+                    analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
+                    heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
+                    heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
+                    heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
+                )
+            else:
+                logger.warning(
+                    "analyze_if_line_startup_missing_artifacts",
+                    seq=int(seq),
+                    pid=int(proc.pid),
+                    rc=(int(early_rc) if early_rc is not None else None),
+                    signal_name=_signal_name_from_return_code(early_rc),
+                    analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
+                    heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
+                    seq_root_exists=bool(artifact_info.get("seq_root_exists")),
+                    logs_dir_exists=bool(artifact_info.get("logs_dir_exists")),
+                )
+                _write_parent_exit_observation(
+                    run_root=os.getcwd(),
+                    seq=int(seq),
+                    phase="startup_missing_artifacts",
+                    rc=early_rc,
+                    artifact_info=artifact_info,
+                    note="process spawned but startup artifacts did not appear within timeout",
+                    inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
+                )
+        rc = await proc.wait()
+        artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
+        _write_parent_exit_observation(
+            run_root=os.getcwd(),
+            seq=int(seq),
+            phase="process_wait_completed",
+            rc=int(rc),
+            artifact_info=artifact_info,
+            note=("legacy analyze subprocess wait completed"),
+            inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
+            child_pid=int(proc.pid),
+            child_alive=False,
+            child_status="wait_completed",
+        )
+        if logger is not None:
+            if int(rc) == 0:
+                artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
+                logger.info(
+                    "analyze_if_line_done",
+                    seq=int(seq),
+                    pid=int(proc.pid),
+                    rc=int(rc),
+                    analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
+                    heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
+                    heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
+                    heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
+                )
+                if not bool(artifact_info.get("analysis_output_exists")):
                     _write_parent_exit_observation(
                         run_root=os.getcwd(),
                         seq=int(seq),
-                        phase="startup_missing_artifacts",
-                        rc=early_rc,
-                        artifact_info=artifact_info,
-                        note="process spawned but startup artifacts did not appear within timeout",
-                        inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
-                    )
-            rc = await proc.wait()
-            artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
-            _write_parent_exit_observation(
-                run_root=os.getcwd(),
-                seq=int(seq),
-                phase="process_wait_completed",
-                rc=int(rc),
-                artifact_info=artifact_info,
-                note=("legacy analyze subprocess wait completed"),
-                inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
-                child_pid=int(proc.pid),
-                child_alive=False,
-                child_status="wait_completed",
-            )
-            if logger is not None:
-                if int(rc) == 0:
-                    artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
-                    logger.info(
-                        "analyze_if_line_done",
-                        seq=int(seq),
-                        pid=int(proc.pid),
-                        rc=int(rc),
-                        analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
-                        heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
-                        heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
-                        heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
-                    )
-                    if not bool(artifact_info.get("analysis_output_exists")):
-                        _write_parent_exit_observation(
-                            run_root=os.getcwd(),
-                            seq=int(seq),
-                            phase="done_without_output",
-                            rc=int(rc),
-                            artifact_info=artifact_info,
-                            note="process exited cleanly but analysis output is missing",
-                            inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
-                        )
-                else:
-                    artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
-                    logger.warning(
-                        "analyze_if_line_failed",
-                        seq=int(seq),
-                        pid=int(proc.pid),
-                        rc=int(rc),
-                        signal_name=_signal_name_from_return_code(int(rc)),
-                        analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
-                        heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
-                        heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
-                        heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
-                    )
-                    _write_parent_exit_observation(
-                        run_root=os.getcwd(),
-                        seq=int(seq),
-                        phase="process_failed",
+                        phase="done_without_output",
                         rc=int(rc),
                         artifact_info=artifact_info,
-                        note="legacy analyze subprocess exited with non-zero return code",
+                        note="process exited cleanly but analysis output is missing",
                         inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
                     )
-        finally:
-            if proc is None and pool_dir:
-                try:
-                    from hybrid_io.token_pool import release
-                    release(pool_dir, kind="analyze")
-                except Exception:
-                    pass
+            else:
+                artifact_info = _collect_analyze_artifacts(run_root=os.getcwd(), seq=int(seq))
+                logger.warning(
+                    "analyze_if_line_failed",
+                    seq=int(seq),
+                    pid=int(proc.pid),
+                    rc=int(rc),
+                    signal_name=_signal_name_from_return_code(int(rc)),
+                    analysis_output_exists=bool(artifact_info.get("analysis_output_exists")),
+                    heartbeat_status_exists=bool(artifact_info.get("heartbeat_status_exists")),
+                    heartbeat_stage=str(artifact_info.get("heartbeat_stage") or ""),
+                    heartbeat_status=str(artifact_info.get("heartbeat_status") or ""),
+                )
+                _write_parent_exit_observation(
+                    run_root=os.getcwd(),
+                    seq=int(seq),
+                    phase="process_failed",
+                    rc=int(rc),
+                    artifact_info=artifact_info,
+                    note="legacy analyze subprocess exited with non-zero return code",
+                    inference=_probe_analyze_liveness(run_root=os.getcwd(), seq=int(seq), stale_after_sec=25.0),
+                )
+    finally:
+        # Legacy subprocess fallback: when the spawn never happened the wrapper
+        # releases the token; when it did, token_state marks the transfer (S13).
+        pass
 
 
 def _track_task(task_set: set, task: asyncio.Task, logger: Optional[Logger] = None, event: Optional[str] = None, **fields):

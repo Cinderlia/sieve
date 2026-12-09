@@ -676,6 +676,13 @@ def _ensure_branch_selector_token_released(meta_dir: str, proc: subprocess.Popen
         except Exception:
             pass
         return
+    # Child still running: it releases its own token on exit. Releasing here
+    # races with release-then-marker and double counts the token (S11).
+    try:
+        if proc.poll() is None:
+            return
+    except Exception:
+        pass
     try:
         ok = token_pool.release(meta_dir, kind="branch_selector")
     except Exception:
@@ -1129,6 +1136,7 @@ class HybridTokenDaemon:
         if not token_pool.try_acquire(self.meta_dir, kind="branch_selector"):
             return
 
+        spawned = False
         try:
             seed_path = ""
             seed_qd = ""
@@ -1216,6 +1224,7 @@ class HybridTokenDaemon:
             err_fp = open(os.path.join(run_dir, "meta", "branch_selector.err"), "a", encoding="utf-8", errors="replace")
             try:
                 p = subprocess.Popen([sys.executable, self.pipeline_py, self._bs_cfg_path, "--config", self._run_cfg_path], cwd=run_dir, stdout=out_fp, stderr=err_fp, env=env)
+                spawned = True
             except Exception as ex:
                 self._update_branch_selector_process_info(
                     run_dir,
@@ -1268,12 +1277,28 @@ class HybridTokenDaemon:
             _save_seen_hashes(self.runtime_root, self.seen_hashes)
             self.logger(self.runtime_root, "branch_selector_start pid=%s run_dir=%s seed=%s" % (str(p.pid), run_dir, seed_path))
         except Exception:
+            if not spawned:
+                try:
+                    token_pool.release(self.meta_dir, kind="branch_selector")
+                except Exception:
+                    pass
+            else:
+                # The child process owns the token now and releases it on exit;
+                # releasing here as well would inflate the counter.
+                try:
+                    self.logger(
+                        self.runtime_root,
+                        "branch_selector_tick_spawn_bookkeeping_error pid=%s traceback=%s"
+                        % (str(getattr(p, "pid", "") if "p" in vars() else ""), traceback.format_exc()),
+                    )
+                except Exception:
+                    pass
             try:
-                token_pool.release(self.meta_dir, kind="branch_selector")
-            except Exception:
-                pass
-            try:
-                self.logger(self.runtime_root, "branch_selector_tick_spawn_error traceback=%s" % traceback.format_exc())
+                self.logger(
+                    self.runtime_root,
+                    "branch_selector_tick_spawn_error spawned=%s traceback=%s"
+                    % (str(bool(spawned)), traceback.format_exc()),
+                )
             except Exception:
                 pass
 

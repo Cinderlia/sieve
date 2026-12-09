@@ -2406,6 +2406,39 @@ def _safe_rmtree(p: str) -> None:
         return
 
 
+_ATTEMPT_ARCHIVE_KEEP = 2
+
+
+def _archive_previous_attempt(test_dir: str, seq: Optional[int]) -> None:
+    """Move a previous attempt's evidence aside before clean_* wipes it (S14).
+
+    PTM re-runs the same seq in the same directory; without this the logs and
+    LLM responses of the failed attempt are deleted before anyone can look.
+    """
+    if not test_dir:
+        return
+    names = [p for p in ('logs', 'rounds', 'symbolic', 'llm', 'pattern') if os.path.isdir(os.path.join(test_dir, p))]
+    if not names:
+        return
+    root = os.path.join(test_dir, 'attempts')
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    if seq is not None:
+        stamp += '_seq_%d' % int(seq)
+    dest = os.path.join(root, stamp)
+    try:
+        os.makedirs(dest, exist_ok=True)
+        for name in names:
+            try:
+                shutil.move(os.path.join(test_dir, name), os.path.join(dest, name))
+            except Exception:
+                pass
+        old = sorted(n for n in os.listdir(root) if os.path.isdir(os.path.join(root, n)))
+        for name in old[:-_ATTEMPT_ARCHIVE_KEEP]:
+            _safe_rmtree(os.path.join(root, name))
+    except Exception:
+        pass
+
+
 def clean_previous_test_outputs(test_dir: str, seq: Optional[int] = None) -> None:
     """Remove prior test outputs (logs/prompts/rounds and optional output json) for a run."""
     if not test_dir:
@@ -4085,7 +4118,40 @@ def _run_symbolic_with_json_retry(prompt_text: str, *, run_dir: str, seq: int, l
                 pass
         if ok:
             break
-    _append_stage_debug(run_dir, "symbolic_json_retry_return", seq=int(seq), attempt_limit=int(tries), final_response_obj_count=len(last.get('response_obj') or []) if isinstance(last, dict) else 0)
+    final_ok = _llm_response_has_valid_json(run_dir, int(seq))
+    if not final_ok:
+        try:
+            last['json_retry_exhausted'] = True
+        except Exception:
+            last = {'json_retry_exhausted': True}
+        try:
+            meta_dir = os.path.join(run_dir, 'meta')
+            os.makedirs(meta_dir, exist_ok=True)
+            with open(os.path.join(meta_dir, 'symbolic_json_retry_exhausted.json'), 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'seq': int(seq),
+                        'attempts': int(tries),
+                        'response_path': str((last or {}).get('response_path') or ''),
+                        'created_at': int(time.time()),
+                    },
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+        except Exception:
+            pass
+        if logger is not None:
+            try:
+                logger.warning(
+                    'symbolic_json_retry_exhausted',
+                    seq=int(seq),
+                    attempt_limit=int(tries),
+                    response_obj_count=len(last.get('response_obj') or []) if isinstance(last, dict) else 0,
+                )
+            except Exception:
+                pass
+    _append_stage_debug(run_dir, "symbolic_json_retry_return", seq=int(seq), attempt_limit=int(tries), final_response_obj_count=len(last.get('response_obj') or []) if isinstance(last, dict) else 0, json_valid=bool(final_ok))
     return last
 
 def _run_analyze_once(
@@ -4106,6 +4172,7 @@ def _run_analyze_once(
     seq_root = os.path.join(test_root, "seqs")
     os.makedirs(seq_root, exist_ok=True)
     run_dir = os.path.join(seq_root, f"seq_{int(n)}")
+    _archive_previous_attempt(run_dir, n)
     clean_previous_test_outputs(run_dir, n)
     clean_llm_io_dirs(run_dir, llm_mode=llm_enabled, llm_test_mode=test_mode)
     logger = Logger(base_dir=run_dir, min_level=('DEBUG' if debug_mode else 'INFO'), name=f'analyze_if_line:{n}', also_console=True)
@@ -4423,6 +4490,17 @@ def _run_analyze_once(
                     logger=logger,
                     attempts=int(retry_cfg.get('llm_json_retry_attempts') or 3),
                 )
+                if isinstance(rr, dict) and rr.get('json_retry_exhausted'):
+                    out['error'] = 'llm_json_retry_exhausted'
+                    out['symbolic_json_retry_exhausted'] = True
+                    try:
+                        logger.warning(
+                            'symbolic_json_retry_exhausted',
+                            seq=int(n),
+                            retry_attempts=int(retry_cfg.get('llm_json_retry_attempts') or 3),
+                        )
+                    except Exception:
+                        pass
                 _append_stage_debug(run_dir, "symbolic_llm_after_run", seq=int(n), response_obj_count=len(rr.get('response_obj') or []) if isinstance(rr, dict) else 0, has_response_path=bool(isinstance(rr, dict) and rr.get('response_path')), has_response_json_path=bool(isinstance(rr, dict) and rr.get('response_json_path')))
                 out['symbolic_prompt_path'] = rr.get('prompt_path')
                 out['symbolic_response_path'] = rr.get('response_path')

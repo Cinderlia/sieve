@@ -92,11 +92,43 @@ except Exception:
     _asyncio_to_thread = None
 
 
+_LLM_IO_EXECUTOR = None
+
+
+def _get_llm_io_executor():
+    """Dedicated thread pool for blocking LLM calls (py3.6 has no to_thread).
+
+    Using the default executor lets timed-out-but-still-blocked urllib calls
+    starve every other _to_thread user, so LLM calls appear to start and never
+    finish (S12).
+    """
+    global _LLM_IO_EXECUTOR
+    if _LLM_IO_EXECUTOR is None:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            _LLM_IO_EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="llm-io")
+        except Exception:
+            _LLM_IO_EXECUTOR = False
+    return _LLM_IO_EXECUTOR or None
+
+
 async def _to_thread(func, *args, **kwargs):
     if _asyncio_to_thread is not None:
         return await _asyncio_to_thread(func, *args, **kwargs)
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+    ex = _get_llm_io_executor()
+    if ex is None:
+        return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+    return await loop.run_in_executor(ex, lambda: func(*args, **kwargs))
+
+
+def _client_accepts_timeout(client) -> bool:
+    fn = getattr(client, "chat_text", None)
+    try:
+        import inspect
+        return "timeout_s" in inspect.signature(fn).parameters
+    except Exception:
+        return False
 
 
 def _create_task(coro):
@@ -274,7 +306,12 @@ async def chat_text_with_retries(
     last_exc = None
     for attempt in range(1, int(max_attempts) + 1):
         try:
-            coro = _to_thread(client.chat_text, prompt=prompt, system=system, temperature=temperature)
+            call_kwargs = dict(prompt=prompt, system=system, temperature=temperature)
+            if call_timeout_s is not None and _client_accepts_timeout(client):
+                # Let the socket deadline match the asyncio deadline so a timed
+                # out call does not keep its worker thread blocked (S12).
+                call_kwargs["timeout_s"] = float(call_timeout_s)
+            coro = _to_thread(client.chat_text, **call_kwargs)
             if call_timeout_s is not None:
                 try:
                     resp = await asyncio.wait_for(coro, timeout=float(call_timeout_s))

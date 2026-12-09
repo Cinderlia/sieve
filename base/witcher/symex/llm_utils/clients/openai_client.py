@@ -38,6 +38,7 @@ class OpenAIClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         extra: Optional[Dict[str, Any]] = None,
+        timeout_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Call `/v1/chat/completions` and return the decoded JSON object."""
         use_model = model or self.default_model
@@ -71,7 +72,7 @@ class OpenAIClient:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with urllib.request.urlopen(req, timeout=(float(timeout_s) if timeout_s is not None else self.timeout_s)) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
             body = ''
@@ -118,6 +119,7 @@ class OpenAIClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         extra: Optional[Dict[str, Any]] = None,
+        timeout_s: Optional[float] = None,
     ) -> str:
         """Convenience wrapper that returns the first choice's message content as text."""
         msgs: List[Dict[str, Any]] = []
@@ -130,6 +132,7 @@ class OpenAIClient:
             temperature=temperature,
             max_tokens=max_tokens,
             extra=extra,
+            timeout_s=timeout_s,
         )
         choices = obj.get('choices')
         if not isinstance(choices, list) or not choices:
@@ -165,6 +168,7 @@ class AnthropicClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         extra: Optional[Dict[str, Any]] = None,
+        timeout_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Call `/v1/messages` and return the decoded JSON object."""
         use_model = model or self.default_model
@@ -204,7 +208,7 @@ class AnthropicClient:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with urllib.request.urlopen(req, timeout=(float(timeout_s) if timeout_s is not None else self.timeout_s)) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
             body = ''
@@ -251,6 +255,7 @@ class AnthropicClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         extra: Optional[Dict[str, Any]] = None,
+        timeout_s: Optional[float] = None,
     ) -> str:
         """Convenience wrapper that returns the concatenated text segments."""
         msgs: List[Dict[str, Any]] = [{'role': 'user', 'content': prompt}]
@@ -261,6 +266,7 @@ class AnthropicClient:
             temperature=temperature,
             max_tokens=max_tokens,
             extra=extra,
+            timeout_s=timeout_s,
         )
         content = obj.get('content')
         if not isinstance(content, list) or not content:

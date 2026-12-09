@@ -104,14 +104,24 @@ def try_acquire(meta_dir: str, *, kind: str) -> bool:
 
 
 def acquire_with_wait(meta_dir: str, *, kind: str, wait_no_token_seconds: int = 10) -> None:
+    """Wait for a token, but never past ``wait_no_token_seconds``.
+
+    The old loop re-slept ``wait_s`` forever, so a leaked counter (no token
+    left, no owner alive) blocked the caller and its executor thread for good.
+    Raising TimeoutError lets the caller log the condition instead of hanging.
+    """
     wait_s = max(0.0, float(wait_no_token_seconds))
+    deadline = time.monotonic() + wait_s
     while True:
-        ok = try_acquire(meta_dir, kind=kind)
-        if ok:
+        if try_acquire(meta_dir, kind=kind):
             return
-        if wait_s <= 0:
-            return
-        time.sleep(float(wait_s))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                "token_pool_acquire_timeout kind=%s meta_dir=%s waited=%.1fs"
+                % (str(kind), str(meta_dir), wait_s)
+            )
+        time.sleep(min(1.0, remaining))
 
 
 def release(meta_dir: str, *, kind: str) -> bool:
