@@ -5,7 +5,7 @@
  * The database matches the reference environment (database `wordpress`, user
  * `root`, empty password). WP_HOME/WP_SITEURL follow the request host so the
  * image can be browsed on any port, while a request that carries the reference
- * host (172.28.8.69:8080) reproduces the reference install exactly, including
+ * host (127.0.0.1) reproduces the reference install exactly, including
  * the logged-in cookie name expected by the Witcher configuration.
  */
 
@@ -32,7 +32,7 @@ define( 'NONCE_SALT',       'Qp7o6i5u4y3t2r1e0w9q8z7x6c5v4b3n2m1l0k9j8h7g6f5d4' 
 $table_prefix = 'wp_';
 
 // The reference install has this address as its site URL.
-$__wp_host = isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : '172.28.8.69:8080';
+$__wp_host = isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : '127.0.0.1';
 define( 'WP_HOME',    'http://' . $__wp_host . '/wordpress' );
 define( 'WP_SITEURL', 'http://' . $__wp_host . '/wordpress' );
 define( 'FS_METHOD', 'direct' );

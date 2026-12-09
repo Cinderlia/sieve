@@ -47,7 +47,7 @@ RUN set -eux; \
     mysql -uroot < /tmp/init.sql; \
     apache2ctl start; \
     curl -fsS -o /tmp/install.html -X POST \
-        -H 'Host: 172.28.8.69:8080' \
+        -H 'Host: 127.0.0.1' \
         --data 'weblog_title=WordPress&user_name=admin&admin_password=admin&admin_password2=admin&admin_email=admin%40admin.com&blog_public=0&Submit=Install+WordPress' \
         'http://127.0.0.1/wordpress/wp-admin/install.php?step=2'; \
     grep -q 'Success!' /tmp/install.html; \

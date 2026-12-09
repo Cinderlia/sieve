@@ -84,8 +84,7 @@ engine loads `AST/` from the config directory (hence the symlinks).
 
 - The configs were copied from the reference environment and only adjusted for
   the container: `/symlibs` -> `/wclibs`, and the frontend `return` parameter
-  was changed from `http://172.28.8.69:8080/joomla/` to
-  `http://127.0.0.1/joomla/`.
+  now points at `http://127.0.0.1/joomla/`.
 - `loginSessionCookie` holds a preset session captured from the installed
   instance. With it, Witcher skips the HTTP login entirely (the `direct`
   postData is not used); the CSRF token in `postData` is the matching

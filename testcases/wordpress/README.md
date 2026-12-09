@@ -88,18 +88,18 @@ ls     # configurations and AST
 
 The configurations keep the test name and the reference values from the
 reference install (`wordpress_slice_test`, `base_url
-http://172.28.8.69:8080/wordpress`); the only values changed are
+http://127.0.0.1/wordpress`); the only values changed are
 `ld_library_path` and `afl_preload`, which point at `/wclibs`.
 
 ## Notes
 
 - `wp-config.php` derives `WP_HOME` and `WP_SITEURL` from the request host, so
   the container can be browsed on any published port. The instance was
-  installed with the reference host (`172.28.8.69:8080`), and the database's
+  installed with the reference host (`127.0.0.1`), and the database's
   `siteurl`/`home` options keep that address; a request with that host produces
   exactly the reference behaviour.
 - The login cookie name is WordPress's `wordpress_logged_in_<md5(siteurl)>`; for
-  the reference host it is `wordpress_logged_in_7723bbe0235aa5cd6ce96b3ca4bf2645`,
+  the reference host it is `wordpress_logged_in_5bd7a9c61cda6e66fc921a05bc80ee93`,
   which is the name the `direct` configuration's `positiveHeaders` expects. On
   another host the cookie name follows that host's URL, while the session works
   the same way.

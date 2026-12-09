@@ -133,8 +133,9 @@ __pycache__
 */__pycache__
 
 
-# 本地审计草稿（不进 git）
+# Local audit drafts (never committed)
 /base/witcher/AUDIT_TODO.md
+/base/witcher/.audit/
 
 # DVWA OOTB request data (test input shipped with the testcase)
 !/testcases/dvwa/request_data.json

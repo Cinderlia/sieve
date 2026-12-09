@@ -6,7 +6,7 @@ import process from "process";
 import puppeteer from "puppeteer";
 import { RequestExplorer } from "./input_sifter2.js";
 
-const SOURCE_BASE = "http://172.28.8.69:8080/";
+const SOURCE_BASE = "http://127.0.0.1/";
 const TARGET_BASE = "http://127.0.0.1/";
 
 
