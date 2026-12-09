@@ -17,7 +17,212 @@ from utils.cpg_utils.graph_mapping import (
 )
 
 _LAST_TRACE_CTX = None
- 
+
+
+def _trace_log_path_from_ctx(ctx):
+    """Derive `<run>/input/trace.log` from the trace index path in ``ctx``."""
+    if not isinstance(ctx, dict):
+        return None
+    tip = ctx.get('trace_index_path') or ''
+    candidates = []
+    tp = ctx.get('trace_path')
+    if tp:
+        candidates.append(str(tp))
+    if tip:
+        try:
+            run_dir = os.path.dirname(os.path.dirname(os.path.abspath(str(tip))))
+            candidates.append(os.path.join(run_dir, 'input', 'trace.log'))
+        except Exception:
+            pass
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    try:
+        cfg = load_app_config(argv=(ctx.get('argv') or None))
+        cand = cfg.find_input_file('trace.log')
+        if cand and os.path.exists(cand):
+            return cand
+    except Exception:
+        pass
+    return None
+
+
+def _ctx_trace_frames(ctx):
+    """Per-run parsed frame tree, cached on ``ctx``; None when unavailable."""
+    if not isinstance(ctx, dict):
+        return None
+    if '_trace_frames' in ctx:
+        return ctx.get('_trace_frames')
+    frames = None
+    trace_path = _trace_log_path_from_ctx(ctx)
+    if trace_path:
+        try:
+            from branch_selector.trace.trace_frames import get_trace_frames
+            frames = get_trace_frames(trace_path)
+        except Exception:
+            frames = None
+    ctx['_trace_frames'] = frames
+    return frames
+
+
+def _seq_to_record_index(frames, recs, ctx):
+    """Map trace seq -> trace_index record index, cached per run."""
+    cached = ctx.get('_trace_seq_to_record') if isinstance(ctx, dict) else None
+    if (isinstance(cached, dict) and cached.get('frames_id') == id(frames)
+            and cached.get('n') == len(recs)):
+        return cached.get('map') or {}
+    mapping = {}
+    for idx, rec in enumerate(recs or []):
+        for s in (rec.get('seqs') or []):
+            try:
+                mapping[int(s)] = int(idx)
+            except Exception:
+                continue
+    if isinstance(ctx, dict):
+        ctx['_trace_seq_to_record'] = {'frames_id': id(frames), 'n': len(recs), 'map': mapping}
+    return mapping
+
+
+def _frame_obj(frames, frame_id):
+    try:
+        return frames['frames'][int(frame_id)]
+    except Exception:
+        return {}
+
+
+def _innermost_frame_id(frames, seq):
+    top = frames.get('top_by_seq') or []
+    try:
+        fid = top[int(seq) - 1]
+    except Exception:
+        return None
+    try:
+        fid = int(fid)
+    except Exception:
+        return None
+    return fid if fid >= 0 else None
+
+
+def _collect_frame_scope_records(*, start_idx, funcid, ctx):
+    """Frame-instance scope: call frames expand forward, others backward.
+
+    Returns ``(scope_recs, locs, stop_info)`` or None when no frame tree is
+    available (caller falls back to the legacy funcid walk).
+    """
+    frames = _ctx_trace_frames(ctx)
+    if not frames:
+        return None
+    recs = ctx.get('trace_index_records') or []
+    if not isinstance(start_idx, int) or not (0 <= start_idx < len(recs)):
+        return None
+    seqs = (recs[start_idx] or {}).get('seqs') or []
+    if not seqs:
+        return None
+    try:
+        seq0 = int(seqs[0])
+    except Exception:
+        return None
+    from branch_selector.trace.trace_frames import frame_span
+    frame_id = _innermost_frame_id(frames, seq0)
+    if frame_id is None:
+        return None
+    frame = _frame_obj(frames, frame_id)
+    span = frame_span(frames, frame_id)
+    if not span:
+        return None
+    begin_seq, end_seq = int(span[0]), int(span[1])
+    seq_idx = _seq_to_record_index(frames, recs, ctx)
+    begin_idx = seq_idx.get(begin_seq)
+    end_idx = seq_idx.get(end_seq)
+    if begin_idx is None or end_idx is None:
+        return None
+
+    cache = ctx.get('_trace_rec_frame_cache') if isinstance(ctx, dict) else None
+    if not (isinstance(cache, dict) and cache.get('recs_id') == id(recs)
+            and cache.get('frames_id') == id(frames)):
+        min_seqs = []
+        frames_of = []
+        for rec in recs:
+            ss = (rec or {}).get('seqs') or []
+            try:
+                ms = int(min(ss))
+            except Exception:
+                ms = None
+            min_seqs.append(ms)
+            frames_of.append(_innermost_frame_id(frames, ms) if ms is not None else None)
+        cache = {'recs_id': id(recs), 'frames_id': id(frames),
+                 'min_seq': min_seqs, 'frame': frames_of}
+        if isinstance(ctx, dict):
+            ctx['_trace_rec_frame_cache'] = cache
+    min_seqs = cache.get('min_seq') or []
+    frames_of = cache.get('frame') or []
+
+    def _frame_within(fid, target):
+        cur = fid
+        guard = 0
+        while cur is not None and guard < 256:
+            if int(cur) == int(target):
+                return True
+            cur = _frame_obj(frames, cur).get('parent')
+            guard += 1
+        return False
+
+    scope_recs = []
+    if frame.get('kind') == 'call':
+        # A callee body is the dynamic frame's whole interior (both sides of the
+        # taint); it sits after the call site in the trace.
+        for i in range(len(recs)):
+            ms = min_seqs[i]
+            if ms is None or ms < begin_seq or ms > end_seq:
+                continue
+            if _frame_within(frames_of[i], frame_id):
+                scope_recs.append(recs[i])
+    else:
+        # Top-level / include bodies are scanned backward like normal statements.
+        for i in range(len(recs) - 1, -1, -1):
+            ms = min_seqs[i]
+            if ms is None or ms > seq0:
+                continue
+            if ms < begin_seq:
+                break
+            if _frame_within(frames_of[i], frame_id):
+                scope_recs.append(recs[i])
+        scope_recs.reverse()
+    locs = []
+    for rec in scope_recs:
+        p = (rec.get('path') or '').strip()
+        ln = rec.get('line')
+        if p and ln is not None:
+            try:
+                locs.append(f"{p}:{int(ln)}")
+            except Exception:
+                pass
+    # Includer climb: for a taint inside a file reached by include, add the
+    # includer's own records (and its ancestors) that ran before the call site.
+    cur = frame.get('parent')
+    child_begin = begin_seq
+    while cur is not None:
+        ancestor = _frame_obj(frames, cur)
+        if ancestor.get('kind') != 'include':
+            break
+        a_span = frame_span(frames, cur)
+        a_begin = int(a_span[0])
+        for i in range(len(recs)):
+            ms = min_seqs[i]
+            if ms is None or ms < a_begin or ms >= child_begin:
+                continue
+            if _frame_within(frames_of[i], cur):
+                p = (recs[i] or {}).get('path') or ''
+                ln = (recs[i] or {}).get('line')
+                if p and ln is not None:
+                    locs.append(f"{p}:{int(ln)}")
+        child_begin = a_begin
+        cur = ancestor.get('parent')
+    stop_by = 'frame_call' if frame.get('kind') == 'call' else 'frame_body'
+    return scope_recs, locs, {'stop_by': stop_by, 'stop_index': begin_idx,
+                              'stop_loc': locs[0] if locs else None}
+
+
 def record_taint_source(taint, ctx):
     """Record the current taint's normalized source string into `ctx['taint_sources']`."""
     if not isinstance(ctx, dict) or not isinstance(taint, dict):
@@ -188,6 +393,10 @@ def _collect_scope_recs_and_locs_raw(*, start_idx: int, funcid: int, ctx: dict):
         funcid_i = int(funcid)
     except Exception:
         return [], [], {'stop_by': None, 'stop_index': None, 'stop_loc': None}
+
+    frame_scope = _collect_frame_scope_records(start_idx=int(start_idx), funcid=funcid_i, ctx=ctx)
+    if frame_scope is not None:
+        return frame_scope
 
     stop_id = find_toplevel_stop_id(funcid_i, nodes)
     scope_recs = []
@@ -423,12 +632,14 @@ def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict):
                 break
     stop_by = stop_info.get('stop_by')
     stop_index = stop_info.get('stop_index')
-    if has_include_in_scope and stop_by == 'toplevel_stop' and isinstance(stop_index, int):
+    use_frames = _ctx_trace_frames(ctx) is not None
+    if has_include_in_scope and not use_frames and stop_by == 'toplevel_stop' and isinstance(stop_index, int):
         extra = _extend_include_scope_from_file_head(stop_index=int(stop_index), funcid=int(funcid), ctx=ctx)
         if extra:
             locs.extend(extra)
     recs = ctx.get('trace_index_records') if isinstance(ctx, dict) else None
-    if has_include_in_scope and isinstance(recs, list) and isinstance(start_idx, int) and 0 <= int(start_idx) < len(recs):
+    if (has_include_in_scope and not use_frames and isinstance(recs, list)
+            and isinstance(start_idx, int) and 0 <= int(start_idx) < len(recs)):
         try:
             p0 = ((recs[int(start_idx)] or {}).get('path') or '').strip()
         except Exception:
