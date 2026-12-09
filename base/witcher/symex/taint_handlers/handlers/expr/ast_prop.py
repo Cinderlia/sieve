@@ -513,9 +513,16 @@ def _collect_initial_scope_from_start(
     funcid: int,
     ctx: dict,
 ) -> Tuple[List[dict], List[str], dict]:
+    """Initial scope for an AST_PROP taint.
+
+    Delegates to ``ast_var`` so the dynamic trace frame tree defines scope
+    boundaries: call frames expand forward through the callee body,
+    top-level/include frames run backward and pull in include descendants.
+    When no reachable trace exists ``ast_var`` falls back to the legacy AST
+    funcid walk. Output shape is unchanged: (records, locs, stop_info).
+    """
     if not isinstance(ctx, dict):
         return [], [], {}
-    nodes = ctx.get('nodes') or {}
     recs = ctx.get('trace_index_records') or []
     if not isinstance(start_idx, int) or start_idx < 0 or start_idx >= len(recs):
         return [], [], {}
@@ -524,36 +531,11 @@ def _collect_initial_scope_from_start(
     except Exception:
         return [], [], {}
 
-    stop_id = ast_var.find_toplevel_stop_id(funcid_i, nodes)
-    scope_recs = []
-    locs = []
-    stop_by = 'file_head'
-    stop_index = None
-    for i in range(int(start_idx), -1, -1):
-        rec = recs[i] or {}
-        node_ids = rec.get('node_ids') or []
-        cur_id = node_ids[0] if node_ids else None
-        cur_funcid = (nodes.get(cur_id) or {}).get('funcid') if cur_id is not None else None
-        if cur_funcid == funcid_i:
-            scope_recs.append(rec)
-            p = (rec.get('path') or '').strip()
-            ln = rec.get('line')
-            if p and ln is not None:
-                try:
-                    locs.append(f"{p}:{int(ln)}")
-                except Exception:
-                    pass
-        if cur_id is not None and cur_id == funcid_i:
-            stop_by = 'funcid'
-            stop_index = int(i)
-            break
-        if cur_id is not None and stop_id is not None and cur_id == stop_id:
-            stop_by = 'toplevel_stop'
-            stop_index = int(i)
-            break
-
-    locs = ast_var.compress_consecutive(locs)
-    return scope_recs, locs, {'stop_by': stop_by, 'stop_index': stop_index}
+    scope_recs, locs, stop_info = ast_var._collect_scope_recs_and_locs_raw(
+        start_idx=int(start_idx), funcid=funcid_i, ctx=ctx
+    )
+    locs = ast_var.compress_consecutive(list(locs or []))
+    return scope_recs, locs, dict(stop_info or {})
 
 
 def expand_receiver_method_scopes(
