@@ -5,15 +5,16 @@
 # Usage:
 #   ./testcases/build_all.sh                  # build all test cases
 #   ./testcases/build_all.sh dvwa phpbb       # build only the given ones
-#   PROXY=http://127.0.0.1:1080 ./testcases/build_all.sh
+#   PROXY=<proxy-url> ./testcases/build_all.sh
 #
 # Every container is built as sieve/<name> from testcases/<name>/Dockerfile.
 # The build context is testcases/<name>/, so sources, configurations and
 # SQL dumps stay in the directory they are documented in.
 #
 # Four targets download their application during the build (bwapp, dvwa,
-# openemr, xvwa); they are built with the host network and the proxy in
-# $PROXY (default http://127.0.0.1:1081). The other eight are fully offline.
+# openemr, xvwa); they are built with the host network, and with the proxy
+# from the PROXY environment variable when one is set. The other eight are
+# fully offline.
 #
 # If the prerequisite runtime image (sieve/php7run) does not exist, the
 # script first runs docker/build.sh, which builds the base images.
@@ -24,7 +25,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTCASES_DIR="$ROOT/testcases"
 PREFIX="sieve"
 RUNTIME_IMAGE="${PREFIX}/php7run"
-PROXY="${PROXY:-http://127.0.0.1:1081}"
+PROXY="${PROXY:-}"
 
 # name|needs-network
 ALL_TARGETS=(
@@ -95,7 +96,7 @@ for entry in "${ALL_TARGETS[@]}"; do
     fi
 done
 
-if [[ "$needs_network" == true ]]; then
+if [[ "$needs_network" == true && -n "$PROXY" ]]; then
     echo "==> checking proxy $PROXY"
     if ! curl -fsS -o /dev/null --max-time 10 -x "$PROXY" https://github.com; then
         echo "error: proxy $PROXY is not reachable." >&2
@@ -120,11 +121,13 @@ for entry in "${ALL_TARGETS[@]}"; do
 
     args=()
     if [[ "$net" == "1" ]]; then
-        args+=(
-            --allow network.host
-            --build-arg "http_proxy=$PROXY"
-            --build-arg "https_proxy=$PROXY"
-        )
+        args+=(--allow network.host)
+        if [[ -n "$PROXY" ]]; then
+            args+=(
+                --build-arg "http_proxy=$PROXY"
+                --build-arg "https_proxy=$PROXY"
+            )
+        fi
     fi
 
     echo
