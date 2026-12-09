@@ -950,6 +950,54 @@ class HybridTokenDaemon:
         self._processed_get_sigs: List[int] = []
         self._processed_get_sigs_set: Set[int] = set()
 
+        self._reconcile_token_pool(int(max_analyze), int(max_bs))
+
+    def _live_token_holders(self) -> int:
+        """Count live processes that may hold a token in this runtime root."""
+        live = 0
+        me = os.getpid()
+        root = str(self.runtime_root or "")
+        if not root:
+            return 0
+        try:
+            pids = os.listdir("/proc")
+        except Exception:
+            return 0
+        for pid in pids:
+            if not pid.isdigit() or int(pid) == me:
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    cmd = f.read().decode("utf-8", "replace").replace("\x00", " ")
+            except Exception:
+                continue
+            if root not in cmd:
+                continue
+            if "analyze_if_line.py" in cmd or "branch_selector" in cmd:
+                live += 1
+        return live
+
+    def _reconcile_token_pool(self, max_analyze: int, max_bs: int) -> None:
+        """Restore permit counters at campaign start when nobody holds them.
+
+        A process killed with SIGKILL never releases its permit, so the
+        counter (which is never re-initialised while the file exists) decays
+        until analysis stalls.  With no live holders the right value is the
+        configured limit; if another daemon/worker is still alive we leave the
+        counters alone to avoid over-issuing permits.
+        """
+        live = self._live_token_holders()
+        if live > 0:
+            return
+        try:
+            token_pool.set_counter(self.meta_dir, kind="analyze", value=int(max_analyze))
+            token_pool.set_counter(self.meta_dir, kind="branch_selector", value=int(max_bs))
+            self.logger.info(
+                "token_pool_reclaimed analyze=%s branch_selector=%s", int(max_analyze), int(max_bs)
+            )
+        except Exception:
+            pass
+
     def _update_branch_selector_process_info(self, run_dir: str, **fields) -> None:
         cur = _read_json(_branch_selector_process_info_path(run_dir))
         if not isinstance(cur, dict):

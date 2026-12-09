@@ -124,6 +124,36 @@ def acquire_with_wait(meta_dir: str, *, kind: str, wait_no_token_seconds: int = 
         time.sleep(min(1.0, remaining))
 
 
+def set_counter(meta_dir: str, *, kind: str, value: int) -> bool:
+    """Force the available-permit counter to ``value``.
+
+    Counters survive across campaigns in the same work dir, and a process
+    killed mid-analysis never runs its release, so the available count only
+    ever decays.  A campaign start (no live holders) can safely restore it.
+    """
+    path = ensure_counter(meta_dir, kind=kind, initial=0)
+    while True:
+        try:
+            f = open(path, "r+", encoding="utf-8", errors="replace")
+        except Exception:
+            return False
+        try:
+            if not _try_lock(f):
+                time.sleep(random.uniform(0.01, 0.1))
+                continue
+            _write_int(f, max(0, int(value)))
+            return True
+        finally:
+            try:
+                _unlock(f)
+            except Exception:
+                pass
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
 def release(meta_dir: str, *, kind: str) -> bool:
     path = ensure_counter(meta_dir, kind=kind, initial=0)
     while True:
