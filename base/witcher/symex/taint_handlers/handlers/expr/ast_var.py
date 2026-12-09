@@ -505,6 +505,206 @@ def _rec_frame_index(frames, recs, ctx):
     return min_seqs, frames_of
 
 
+# ---------------------------------------------------------------------------
+# S52: same-object method calls inside an object taint's scope.
+#
+# When the taint is an object, any method call on the same receiver can read or
+# write its state, so those callee bodies belong to the scope.  The trace says
+# which call instances actually ran (one frame per loop/recursion instance);
+# the AST supplies the receiver name and the object aliases.
+# ---------------------------------------------------------------------------
+
+_OBJ_ALIAS_MAX_HOPS = 4
+_OBJ_CALL_MAX_DEPTH = 5
+
+
+def _strip_dollar_name(name):
+    v = (name or '').strip()
+    if v.startswith('$'):
+        v = v[1:]
+    if '->' in v:
+        v = v.split('->', 1)[0].strip()
+    if '(' in v:
+        v = v.split('(', 1)[0].strip()
+    return v
+
+
+def _sorted_children(nid, nodes, children_of):
+    ch = list(children_of.get(int(nid), []) or [])
+    ch.sort(key=lambda x: ((nodes.get(int(x)) or {}).get('childnum')
+                           if (nodes.get(int(x)) or {}).get('childnum') is not None else 10 ** 9))
+    return ch
+
+
+def _ast_var_name(nid, nodes, children_of):
+    nx = nodes.get(int(nid)) or {}
+    if (nx.get('type') or '') != 'AST_VAR':
+        return ''
+    try:
+        from utils.extractors.if_extract import get_string_children
+        ss = get_string_children(int(nid), children_of, nodes)
+        if ss:
+            return _strip_dollar_name(ss[0][1])
+    except Exception:
+        pass
+    return _strip_dollar_name(nx.get('code') or nx.get('name') or '')
+
+
+def _object_names_from_taint(taint):
+    """Receiver names that can denote the tainted object."""
+    if not isinstance(taint, dict):
+        return set()
+    if (taint.get('type') or '').strip() != 'AST_VAR':
+        return set()
+    name = _strip_dollar_name(taint.get('name') or taint.get('code') or '')
+    return {name} if name else set()
+
+
+def _collect_alias_names(*, frames, frame, obj_names, recs, min_seqs, frames_of,
+                         ctx, start_seq):
+    """Follow `$alias = $obj` assignments executed before the taint (few hops)."""
+    nodes = ctx.get('nodes') or {}
+    children_of = ctx.get('children_of') or {}
+    names = set(obj_names or ())
+    if not names or not isinstance(start_seq, int):
+        return names
+    frame_id = frame.get('id')
+    for _hop in range(_OBJ_ALIAS_MAX_HOPS):
+        added = set()
+        for i in range(len(recs)):
+            if frames_of[i] != frame_id:
+                continue
+            ms = min_seqs[i]
+            if ms is None or ms >= start_seq:
+                continue
+            for nid in (recs[i].get('node_ids') or []):
+                nx = nodes.get(int(nid)) or {}
+                if (nx.get('type') or '') not in ('AST_ASSIGN', 'AST_ASSIGN_REF'):
+                    continue
+                ch = _sorted_children(nid, nodes, children_of)
+                if len(ch) < 2:
+                    continue
+                lhs_name = _ast_var_name(ch[0], nodes, children_of)
+                if not lhs_name or lhs_name in names or lhs_name in added:
+                    continue
+                rhs_name = _ast_var_name(ch[1], nodes, children_of)
+                if rhs_name and rhs_name in names:
+                    added.add(lhs_name)
+        if not added:
+            break
+        names |= added
+    return names
+
+
+def _norm_trace_path(p):
+    v = (p or '').strip()
+    if v.startswith('/app/'):
+        v = v[5:]
+    return v.lstrip('/')
+
+
+def _frame_call_receiver(frames, frame, recs, ctx):
+    """(receiver, method) of the AST_METHOD_CALL recorded at a frame's site."""
+    site_path = (frame.get('site_path') or '').strip()
+    site_line = frame.get('site_line')
+    if not site_path or site_line is None:
+        return None, None
+    nodes = ctx.get('nodes') or {}
+    children_of = ctx.get('children_of') or {}
+    want = _norm_trace_path(site_path)
+    try:
+        from .this_scope import _method_call_recv_name
+    except Exception:
+        _method_call_recv_name = None
+    for rec in recs:
+        if _norm_trace_path(rec.get('path')) != want or rec.get('line') != site_line:
+            continue
+        for nid in (rec.get('node_ids') or []):
+            if (nodes.get(int(nid)) or {}).get('type') != 'AST_METHOD_CALL':
+                continue
+            if _method_call_recv_name is None:
+                continue
+            recv, name = _method_call_recv_name(int(nid), nodes, children_of)
+            return recv, name
+    return None, None
+
+
+def _collect_object_call_recs(*, frames, recs, frame_id, obj_names, min_seqs,
+                              frames_of, ctx):
+    """Whole bodies of same-object call frames inside a frame-instance scope.
+
+    Returns ``(extra_recs, meta)``.  Call frames are selected by their trace
+    instance (so loops/recursion each contribute once) and by receiver name;
+    calls nested inside an already-included same-object frame may use `$this`.
+    """
+    from branch_selector.trace.trace_frames import frame_span
+    if frame_id is None:
+        return [], []
+    names = set(obj_names or ())
+    span = frame_span(frames, frame_id)
+    if not names or not span:
+        return [], []
+    enclosing_begin, enclosing_end = int(span[0]), int(span[1])
+    cands = []
+    for f in (frames.get('frames') or []):
+        if (f.get('kind') or '') != 'call':
+            continue
+        fid = int(f.get('id'))
+        if fid == int(frame_id):
+            continue
+        chain = []
+        cur = f.get('parent')
+        seen_ids = set()
+        while cur is not None and int(cur) != int(frame_id):
+            cid = int(cur)
+            if cid in seen_ids:
+                chain = None
+                break
+            seen_ids.add(cid)
+            chain.append(cid)
+            cur = _frame_obj(frames, cur).get('parent')
+        if chain is None or cur is None:
+            continue
+        fspan = frame_span(frames, fid)
+        if not fspan:
+            continue
+        if int(fspan[0]) < enclosing_begin or int(fspan[1]) > enclosing_end:
+            continue
+        cands.append((len(chain), chain, f))
+    cands.sort(key=lambda x: x[0])
+    matched = set()
+    seen_recs = set()
+    out = []
+    meta = []
+    for chain_depth, chain, f in cands:
+        if chain_depth > _OBJ_CALL_MAX_DEPTH:
+            continue
+        fid = int(f.get('id'))
+        eff_names = set(names)
+        if any(int(a) in matched for a in chain):
+            eff_names.add('this')
+        recv, cname = _frame_call_receiver(frames, f, recs, ctx)
+        if not recv or recv not in eff_names:
+            continue
+        matched.add(fid)
+        fspan = frame_span(frames, fid)
+        b, e = int(fspan[0]), int(fspan[1])
+        for i in range(len(recs)):
+            ms = min_seqs[i]
+            if ms is None or ms < b or ms > e:
+                continue
+            if _frame_within_chain(frames, frames_of[i], fid):
+                if id(recs[i]) in seen_recs:
+                    continue
+                seen_recs.add(id(recs[i]))
+                out.append(recs[i])
+        meta.append({
+            'frame_id': fid, 'receiver': recv, 'name': cname,
+            'begin': b, 'end': e, 'depth': chain_depth,
+        })
+    return out, meta
+
+
 def _collect_frame_scope_records(*, start_idx, funcid, ctx):
     """Frame-instance scope: call frames expand forward, others backward.
 
@@ -1040,8 +1240,43 @@ def _extend_include_scope_from_includer(*, start_index: int, included_path: str,
     finally:
         ctx['_ast_include_includer_depth'] = depth_i
 
-def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict):
+def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict, obj_names=None):
     scope_recs, locs, stop_info = _collect_scope_recs_and_locs_raw(start_idx=start_idx, funcid=funcid, ctx=ctx)
+    use_frames = _ctx_trace_frames(ctx) is not None
+    if use_frames and obj_names:
+        frames = _ctx_trace_frames(ctx)
+        recs = ctx.get('trace_index_records') if isinstance(ctx, dict) else None
+        if (isinstance(recs, list) and isinstance(start_idx, int)
+                and 0 <= int(start_idx) < len(recs)):
+            try:
+                min_seqs, frames_of = _rec_frame_index(frames, recs, ctx)
+                start_seq = min_seqs[int(start_idx)]
+                frame_id = _innermost_frame_id(frames, start_seq)
+                frame = _frame_obj(frames, frame_id) if frame_id is not None else {}
+                names = _collect_alias_names(
+                    frames=frames, frame=frame, obj_names=obj_names, recs=recs,
+                    min_seqs=min_seqs, frames_of=frames_of, ctx=ctx,
+                    start_seq=start_seq)
+                extra, obj_meta = _collect_object_call_recs(
+                    frames=frames, recs=recs, frame_id=frame_id, obj_names=names,
+                    min_seqs=min_seqs, frames_of=frames_of, ctx=ctx)
+                if extra:
+                    have = set(id(r) for r in (scope_recs or []))
+                    for rec in extra:
+                        if id(rec) in have:
+                            continue
+                        scope_recs.append(rec)
+                        have.add(id(rec))
+                    scope_recs.sort(key=lambda r: int(min((r or {}).get('seqs') or [0])))
+                    for rec in extra:
+                        locs.append('%s:%s' % ((rec or {}).get('path'), (rec or {}).get('line')))
+                    locs = list(dict.fromkeys(locs))
+                stop_info = dict(stop_info or {})
+                stop_info['object_calls'] = obj_meta
+                stop_info['object_names'] = sorted(names)
+            except Exception as ex:
+                stop_info = dict(stop_info or {})
+                stop_info['object_scope_error'] = repr(ex)
     nodes = ctx.get('nodes') if isinstance(ctx, dict) else {}
     has_include_in_scope = False
     if isinstance(nodes, dict):
@@ -1147,7 +1382,9 @@ def process(taint, ctx):
         step['stop_id_c'] = stop_id
         step['stop_id_c_line'] = (nodes.get(stop_id) or {}).get('lineno')
 
-    scope_recs, results, stop_info = collect_scope_recs_and_locs(start_idx=int(start_idx), funcid=int(funcid), ctx=ctx)
+    obj_names = _object_names_from_taint(taint)
+    scope_recs, results, stop_info = collect_scope_recs_and_locs(
+        start_idx=int(start_idx), funcid=int(funcid), ctx=ctx, obj_names=obj_names)
     stop_by = stop_info.get('stop_by')
     stop_index = stop_info.get('stop_index')
     stop_loc = stop_info.get('stop_loc')
