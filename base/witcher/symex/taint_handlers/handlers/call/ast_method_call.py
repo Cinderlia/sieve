@@ -913,7 +913,7 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
                     frames=frames, frame=callee_frame,
                     frame_kinds=ast_var._frame_kind_map(frames, ctx),
                     frames_of=frames_of, min_seqs=min_seqs, recs=recs,
-                    scope_recs=caller_recs,
+                    scope_recs=caller_recs, ctx=ctx,
                 )
                 seen = set()
                 for r in rows or []:
@@ -954,8 +954,9 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
                 post_recs = []
                 post_n = ast_var._collect_call_post_recs(
                     frames=frames, frame=callee_frame,
+                    frame_kinds=ast_var._frame_kind_map(frames, ctx),
                     frames_of=frames_of, min_seqs=min_seqs, recs=recs,
-                    scope_recs=post_recs,
+                    scope_recs=post_recs, ctx=ctx,
                 )
                 _append_recs(post_recs)
                 if post_n:

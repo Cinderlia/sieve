@@ -346,6 +346,88 @@ def _frame_within_chain(frames, fid, target):
     return False
 
 
+def _toplevel_funcids(ctx):
+    """Set of file-level AST_TOPLEVEL node ids (each file has its own)."""
+    tops = ctx.get('_toplevel_funcids')
+    if tops is None:
+        nodes = ctx.get('nodes') or {}
+        tops = set()
+        for nid, n in nodes.items():
+            if (n or {}).get('type') == 'AST_TOPLEVEL':
+                try:
+                    tops.add(int(nid))
+                except Exception:
+                    pass
+        ctx['_toplevel_funcids'] = tops
+    return tops
+
+
+def _frame_body_funcid(frames, frames_of, ctx, recs, frame_id):
+    """S58: the funcid of the function body reached by ``frame_id``, if any.
+
+    A frame is file-level while its records carry the enclosing file's
+    AST_TOPLEVEL funcid (include frames included).  The first record whose
+    node carries a non-TOPLEVEL funcid marks the function body this frame
+    executes; include-expanded statements keep their own file TOPLEVEL funcid
+    and never look like a body.
+    """
+    cache = ctx.get('_frame_body_funcid_cache')
+    if cache is None:
+        cache = ctx['_frame_body_funcid_cache'] = {}
+    if frame_id in cache:
+        return cache[frame_id]
+    nodes = ctx.get('nodes') or {}
+    tops = _toplevel_funcids(ctx)
+    body_fid = None
+    try:
+        for i in range(len(recs)):
+            if frames_of[i] != frame_id:
+                continue
+            for nid in (recs[i].get('node_ids') or [])[:8]:
+                try:
+                    f = (nodes.get(int(nid)) or {}).get('funcid')
+                except Exception:
+                    continue
+                if f is None:
+                    continue
+                f = int(f)
+                if f not in tops:
+                    body_fid = f
+                    break
+            if body_fid is not None:
+                break
+    except Exception:
+        body_fid = None
+    cache[frame_id] = body_fid
+    return body_fid
+
+
+def _record_in_function_body(ctx, rec, frames, frames_of, i, recs):
+    """S58: True when ``rec`` executes inside the function body of its frame.
+
+    The frame kind is not consulted: the funcid carried by the executed AST
+    nodes decides.  Include-expanded statements keep the included file's
+    TOPLEVEL funcid, so an include is never deducted as a whole; only records
+    whose funcid equals the body funcid of their innermost frame (i.e. code
+    inside a function, recursion included) are deducted.
+    """
+    frame_id = frames_of[i]
+    if frame_id is None:
+        return False
+    body_fid = _frame_body_funcid(frames, frames_of, ctx, recs, frame_id)
+    if body_fid is None:
+        return False
+    nodes = ctx.get('nodes') or {}
+    for nid in (rec.get('node_ids') or []):
+        try:
+            f = (nodes.get(int(nid)) or {}).get('funcid')
+        except Exception:
+            continue
+        if f is not None and int(f) == body_fid:
+            return True
+    return False
+
+
 def _call_frame_meta(frame, recs=None):
     """Trace-side call metadata: callee params (cvmap), SEND ops, by-ref flag.
 
@@ -377,7 +459,7 @@ def _is_bootstrap_path(path):
 
 
 def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs,
-                              recs, scope_recs):
+                              recs, scope_recs, ctx):
     """Seq-decreasing caller slice + by-ref continuation for a call frame.
 
     ``scope_recs`` already holds the callee body; caller records are appended
@@ -412,6 +494,8 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                     continue
                 if not _frame_within_chain(frames, frames_of[i], cur):
                     continue
+                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+                    continue
                 if _is_bootstrap_path(recs[i].get('path')):
                     continue
                 if include_sites:
@@ -424,9 +508,9 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 seen.add(id(recs[i]))
             break
         if a_kind == 'include':
-            # The includer's own statements up to the call site.  S55: going
-            # backwards in trace order means the code already ran, so earlier
-            # callee bodies join too instead of being filtered out.
+            # The includer's own statements up to the call site; includes are
+            # textual expansion, so their records stay (S57) while nested
+            # function bodies are deducted.
             include_sites.add((_norm_loc_path(anc.get('site_path')), anc.get('site_line')))
             for i in range(len(recs)):
                 ms = min_seqs[i]
@@ -435,6 +519,8 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 if _is_bootstrap_path(recs[i].get('path')):
                     continue
                 if not _frame_within_chain(frames, frames_of[i], cur):
+                    continue
+                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
                     continue
                 if id(recs[i]) in seen:
                     continue
@@ -452,6 +538,8 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 if ms is None or ms < a_begin or ms >= child_begin:
                     continue
                 if not _frame_within_chain(frames, frames_of[i], cur):
+                    continue
+                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
                     continue
                 if id(recs[i]) in seen:
                     continue
@@ -472,6 +560,8 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 continue
             if not _frame_within_chain(frames, frames_of[i], parent_id):
                 continue
+            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+                continue
             if _is_bootstrap_path(recs[i].get('path')):
                 continue
             if id(recs[i]) in seen:
@@ -481,13 +571,15 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
     return meta, layers
 
 
-def _collect_call_post_recs(*, frames, frame, frames_of, min_seqs, recs, scope_recs):
+def _collect_call_post_recs(*, frames, frame, frame_kinds, frames_of, min_seqs,
+                            recs, scope_recs, ctx):
     """S56: caller statements executed after the callee returns.
 
     The call's return value is treated as a taint, so the caller keeps using
-    it and the statement flow that follows the call belongs to the slice.  The
-    whole parent frame subtree is taken (S54/S55: no tightening); the caller
-    chain itself is bounded by the parent frame, not chased further.
+    it and the statement flow that follows the call belongs to the slice.  Only
+    the parent frame's own statements (and its includes) are taken: nested
+    function bodies are deducted (S57), and the caller chain stops at the
+    parent frame.
     """
     from branch_selector.trace.trace_frames import frame_span
     parent_id = frame.get('parent')
@@ -506,6 +598,8 @@ def _collect_call_post_recs(*, frames, frame, frames_of, min_seqs, recs, scope_r
         if ms is None or ms <= end_seq or ms > p_end:
             continue
         if not _frame_within_chain(frames, frames_of[i], parent_id):
+            continue
+        if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
             continue
         if _is_bootstrap_path(recs[i].get('path')):
             continue
@@ -851,7 +945,7 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
         call_meta, call_layers = _collect_call_caller_recs(
             frames=frames, frame=frame, frame_kinds=frame_kinds,
             frames_of=frames_of, min_seqs=min_seqs, recs=recs,
-            scope_recs=scope_recs,
+            scope_recs=scope_recs, ctx=ctx,
         )
         scope_recs.sort(key=lambda r: int(min((r or {}).get('seqs') or [0])))
     else:
@@ -864,8 +958,11 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
                 break
             if not _frame_within(frames_of[i], frame_id):
                 continue
-            # S54: no tightening.  Callee bodies that already returned before
-            # the taint are part of the executed flow seen by this frame.
+            # S57: function bodies are their own scope (funcid changes, or a
+            # recursive call re-enters the same funcid); only the call-site
+            # record (which lives in this frame) stays.  Includes are kept.
+            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+                continue
             scope_recs.append(recs[i])
         scope_recs.reverse()
     locs = []
@@ -896,7 +993,7 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
             ms = min_seqs[i]
             if ms is None or ms < a_begin or ms >= child_begin:
                 continue
-            if frame_kinds.get(frames_of[i]) == 'call':
+            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
                 # A callee body executed in the middle of the includer is not part
                 # of the caller's own statement flow.
                 continue
