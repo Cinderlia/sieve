@@ -312,6 +312,165 @@ def _innermost_frame_id(frames, seq):
     return fid if fid >= 0 else None
 
 
+# ---------------------------------------------------------------------------
+# S50: caller-side argument slice for function-call frames.
+#
+# The trace is the authority on the dynamic call order; the AST supplies the
+# node details.  A call frame's slice is therefore
+#   (caller-side argument evaluation, seq-decreasing from the call site)
+#   U (callee body, seq-increasing inside the frame)
+# with a trace-side SEND<->RECV mapping for diagnostics and for by-ref params.
+# Caller chains are followed at most `_S50_MAX_CALL_LAYERS` call levels up.
+# ---------------------------------------------------------------------------
+
+_S50_MAX_CALL_LAYERS = 5
+_CALL_SEND_OPS = frozenset({
+    'ZEND_SEND_FUNC_ARG', 'ZEND_SEND_VAR', 'ZEND_SEND_VAL',
+    'ZEND_SEND_VAR_EX', 'ZEND_SEND_REF', 'ZEND_SEND_UNPACK',
+})
+_BYREF_SEND_OPS = frozenset({'ZEND_SEND_VAR_EX', 'ZEND_SEND_REF'})
+
+
+def _frame_within_chain(frames, fid, target):
+    """True when frame ``fid`` is ``target`` or one of its descendants."""
+    cur = fid
+    guard = 0
+    while cur is not None and guard < 256:
+        try:
+            if int(cur) == int(target):
+                return True
+        except Exception:
+            return False
+        cur = _frame_obj(frames, cur).get('parent')
+        guard += 1
+    return False
+
+
+def _call_frame_meta(frame, recs=None):
+    """Trace-side call metadata: callee params (cvmap), SEND ops, by-ref flag.
+
+    Filled by ``trace_frames.parse_trace_frames`` from the raw opcode trace;
+    falls back to an empty map when a caller passes a hand-built frame.
+    """
+    params = []
+    cm = (frame.get('cvmap') or '').strip()
+    if cm:
+        for item in cm.split(','):
+            if ':' not in item:
+                continue
+            k, v = item.split(':', 1)
+            try:
+                params.append({'index': int(k), 'name': v.strip()})
+            except Exception:
+                continue
+    return {
+        'func': (frame.get('func') or '').strip(),
+        'params': params,
+        'sends': list(frame.get('sends') or []),
+        'by_ref': bool(frame.get('by_ref')),
+    }
+
+
+def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs,
+                              recs, scope_recs):
+    """Seq-decreasing caller slice + by-ref continuation for a call frame.
+
+    ``scope_recs`` already holds the callee body; caller records are appended
+    (deduped by record identity) and the caller chain is walked outward.
+    Returns ``(meta, layers)`` where ``layers`` is the number of call frames
+    that contributed.
+    """
+    from branch_selector.trace.trace_frames import frame_span
+    seen = set(id(r) for r in scope_recs)
+    meta = _call_frame_meta(frame, recs)
+    layers = 0
+    include_sites = set()
+    child_begin = int(frame.get('begin_seq') or 0)
+    cur = frame.get('parent')
+    guard = 0
+    while cur is not None and guard < 256:
+        guard += 1
+        anc = _frame_obj(frames, cur)
+        a_span = frame_span(frames, cur)
+        if not anc or not a_span:
+            break
+        a_begin = int(a_span[0])
+        a_kind = frame_kinds.get(cur) or ''
+        if anc.get('is_root'):
+            # Request-level statements executed before the call expression.
+            # When the call is buried inside included files, only the include
+            # site itself belongs to the caller side (the request bootstrap,
+            # e.g. the coverage auto-prepend file, is instrumentation noise).
+            for i in range(len(recs)):
+                ms = min_seqs[i]
+                if ms is None or ms < a_begin or ms >= child_begin:
+                    continue
+                if frames_of[i] != cur:
+                    continue
+                if include_sites:
+                    loc = (_norm_loc_path(recs[i].get('path')), recs[i].get('line'))
+                    if loc not in include_sites:
+                        continue
+                if id(recs[i]) in seen:
+                    continue
+                scope_recs.append(recs[i])
+                seen.add(id(recs[i]))
+            break
+        if a_kind == 'include':
+            # The includer's own statements up to the call site; callee bodies
+            # that ran earlier are separate scopes and do not join.
+            include_sites.add((_norm_loc_path(anc.get('site_path')), anc.get('site_line')))
+            for i in range(len(recs)):
+                ms = min_seqs[i]
+                if ms is None or ms < a_begin or ms >= child_begin:
+                    continue
+                if frame_kinds.get(frames_of[i]) == 'call':
+                    continue
+                if not _frame_within_chain(frames, frames_of[i], cur):
+                    continue
+                if id(recs[i]) in seen:
+                    continue
+                scope_recs.append(recs[i])
+                seen.add(id(recs[i]))
+            child_begin = a_begin
+            cur = anc.get('parent')
+            continue
+        if a_kind == 'call':
+            layers += 1
+            if layers > _S50_MAX_CALL_LAYERS:
+                break
+            for i in range(len(recs)):
+                ms = min_seqs[i]
+                if ms is None or ms < a_begin or ms >= child_begin:
+                    continue
+                if not _frame_within_chain(frames, frames_of[i], cur):
+                    continue
+                if id(recs[i]) in seen:
+                    continue
+                scope_recs.append(recs[i])
+                seen.add(id(recs[i]))
+            child_begin = a_begin
+            cur = anc.get('parent')
+            continue
+        break
+    # By-ref parameters: the caller keeps using the variable after the call
+    # returns, so the caller statements that follow belong to the slice.
+    if meta.get('by_ref'):
+        end_seq = int(frame.get('end_seq') or 0)
+        parent_id = frame.get('parent')
+        for i in range(len(recs)):
+            ms = min_seqs[i]
+            if ms is None or ms <= end_seq:
+                continue
+            if frames_of[i] != parent_id:
+                break
+            if id(recs[i]) in seen:
+                continue
+            scope_recs.append(recs[i])
+            seen.add(id(recs[i]))
+    return meta, layers
+
+
 def _collect_frame_scope_records(*, start_idx, funcid, ctx):
     """Frame-instance scope: call frames expand forward, others backward.
 
@@ -380,15 +539,23 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
     scope_recs = []
     frame_kinds = _frame_kind_map(frames, ctx)
     is_root_frame = bool(frame.get('is_root'))
+    call_meta = None
+    call_layers = 0
     if frame_kind == 'call':
-        # A callee body is the dynamic frame's whole interior (both sides of the
-        # taint); it sits after the call site in the trace.
+        # Callee body: the dynamic frame's whole interior (both sides of the
+        # taint), then the caller-side argument slice (S50).
         for i in range(len(recs)):
             ms = min_seqs[i]
             if ms is None or ms < begin_seq or ms > end_seq:
                 continue
             if _frame_within(frames_of[i], frame_id):
                 scope_recs.append(recs[i])
+        call_meta, call_layers = _collect_call_caller_recs(
+            frames=frames, frame=frame, frame_kinds=frame_kinds,
+            frames_of=frames_of, min_seqs=min_seqs, recs=recs,
+            scope_recs=scope_recs,
+        )
+        scope_recs.sort(key=lambda r: int(min((r or {}).get('seqs') or [0])))
     else:
         # Top-level / include bodies are scanned backward like normal statements.
         for i in range(len(recs) - 1, -1, -1):
@@ -445,9 +612,16 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
         child_begin = a_begin
         cur = ancestor.get('parent')
     stop_by = 'frame_call' if frame_kind == 'call' else 'frame_body'
-    return scope_recs, locs, {'stop_by': stop_by, 'stop_index': begin_idx,
-                              'stop_loc': locs[0] if locs else None,
-                              'frame_kind': frame_kind}
+    stop_info = {'stop_by': stop_by, 'stop_index': begin_idx,
+                 'stop_loc': locs[0] if locs else None,
+                 'frame_kind': frame_kind}
+    if call_meta is not None:
+        stop_info['call_layers'] = call_layers
+        stop_info['call_sends'] = len(call_meta.get('sends') or [])
+        stop_info['call_params'] = [p.get('name') for p in (call_meta.get('params') or [])]
+        stop_info['call_by_ref'] = bool(call_meta.get('by_ref'))
+        stop_info['call_func'] = call_meta.get('func')
+    return scope_recs, locs, stop_info
 
 
 def record_taint_source(taint, ctx):

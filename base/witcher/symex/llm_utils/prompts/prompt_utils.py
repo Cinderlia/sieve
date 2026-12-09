@@ -24,6 +24,32 @@ HIDDEN_VALUE_PLACEHOLDER = "<HIDDEN>"
 INPUT_VALUE_MASK_NOTICE = "Note: Some parameter values exceed 32 characters in length. The specific values have been hidden, with only the parameter keys retained."
 _SYMEX_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# S50: the slice handed to the LLM is capped at 128k tokens (rough char estimate;
+# no other limit is applied to scope size).
+SLICE_TOKEN_LIMIT = 131072
+_CHARS_PER_TOKEN = 4
+
+
+def _cap_slice_lines(lines, *, limit_tokens=SLICE_TOKEN_LIMIT):
+    """Truncate a rendered slice so its estimated size stays under the cap."""
+    if not lines:
+        return lines
+    limit_chars = int(limit_tokens) * _CHARS_PER_TOKEN
+    out = []
+    used = 0
+    truncated = False
+    for ln in lines:
+        n = len(ln) + 1
+        if used + n > limit_chars and out:
+            truncated = True
+            break
+        out.append(ln)
+        used += n
+    if truncated:
+        out.append('// <SCOPE_TRUNCATED: slice exceeds %d tokens, tail omitted>'
+                   % int(limit_tokens))
+    return out
+
 
 def render_template(template: str, **kwargs: Any) -> str:
     """Render a string.Template using `safe_substitute`."""
@@ -994,10 +1020,12 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
     out_lines.sort(key=lambda x: (x[0], x[1], x[2]))
     rest = [s for _, _, _, s in out_lines]
     if preamble_out and rest:
-        return '\n'.join(list(preamble_out) + [''] + rest)
-    if preamble_out:
-        return '\n'.join(preamble_out)
-    return '\n'.join(rest)
+        lines = list(preamble_out) + [''] + rest
+    elif preamble_out:
+        lines = list(preamble_out)
+    else:
+        lines = rest
+    return '\n'.join(_cap_slice_lines(lines))
 
 
 def locs_to_scope_seqs(locs, ctx, *, ref_seq: Optional[int], prefer: str = 'forward'):

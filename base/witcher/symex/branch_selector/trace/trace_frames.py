@@ -66,6 +66,10 @@ def parse_trace_frames(trace_path, max_seq=None):
             'include_path': None,
             'include_line': None,
             'frames_below': None,
+            # S50: caller-side argument info (opcode trace is authoritative).
+            'sends': [],
+            'cvmap': None,
+            'by_ref': False,
         }
         frames.append(fr)
         site_to_frames.setdefault((path, line), []).append(fid)
@@ -99,6 +103,19 @@ def parse_trace_frames(trace_path, max_seq=None):
             if path and path != top.get('site_path'):
                 top['include_path'] = path
                 top['include_line'] = ln
+
+        # S50: caller-side sends and callee cvmap, parsed from the raw trace.
+        if top is not None and top.get('kind') == 'call':
+            if 'cvmap=' in line and top.get('cvmap') is None:
+                m = line.find('cvmap=')
+                top['cvmap'] = line[m + 6:].split(' ', 1)[0].strip() or None
+            if 'op=ZEND_SEND_' in line:
+                m = line.find('op=ZEND_SEND_')
+                send_op = line[m + 3:].split(' ', 1)[0]
+                if send_op not in top['sends']:
+                    top['sends'].append(send_op)
+                if send_op in ('ZEND_SEND_VAR_EX', 'ZEND_SEND_REF'):
+                    top['by_ref'] = True
 
         # First record of a call frame that runs in another file: remember the
         # callee entry so the frame can be matched to an AST funcid later.
