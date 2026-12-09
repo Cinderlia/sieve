@@ -469,6 +469,155 @@ def _last_trace_seq_from_records(recs) -> int:
             continue
     return int(last_seq)
 
+def _norm_trace_path(path: str) -> str:
+    """Normalize a trace/CPG path for comparison (`/app/dvwa/x.php` -> `dvwa/x.php`)."""
+    p = (path or '').strip().replace('\\', '/')
+    if p.startswith('/app/'):
+        p = p[len('/app/'):]
+    # Trace record paths are lower-cased by the trace index; compare case-insensitively.
+    return p.lstrip('/').lower()
+
+
+def _trace_frames_for_ctx(ctx):
+    """Return the dynamic frame tree for the current run, or None."""
+    if not isinstance(ctx, dict):
+        return None
+    if '_trace_frames' in ctx:
+        return ctx.get('_trace_frames') or None
+    try:
+        from branch_selector.trace.trace_frames import get_trace_frames
+    except Exception:
+        return None
+    trace_path = (ctx.get('trace_path') or '').strip()
+    if not trace_path:
+        try:
+            cfg = load_app_config(
+                config_path=os.path.join(os.path.abspath(os.getcwd()), 'config.json'),
+                base_dir=os.getcwd(),
+            )
+            trace_path = cfg.find_input_file('trace.log') or ''
+        except Exception:
+            trace_path = ''
+    frames = get_trace_frames(trace_path) if trace_path else None
+    ctx['_trace_frames'] = frames
+    return frames
+
+
+def _callee_frame_for_call(frames, call_seq: int, call_path: str, call_line):
+    """Frame pushed by the call at `call_path:call_line` (first one at/after call_seq)."""
+    if not frames or not call_path or call_line is None:
+        return None
+    want_path = _norm_trace_path(call_path)
+    best = None
+    for fr in frames.get('frames') or []:
+        try:
+            begin = int(fr.get('begin_seq') or 0)
+        except Exception:
+            continue
+        if begin < int(call_seq):
+            continue
+        if _norm_trace_path(fr.get('site_path')) != want_path:
+            continue
+        try:
+            if int(fr.get('site_line')) != int(call_line):
+                continue
+        except Exception:
+            continue
+        if best is None or begin < int(best.get('begin_seq')):
+            best = fr
+    return best
+
+
+def _compute_call_execution_scope_range_from_frames(*, call_seq: int, recs: List[dict],
+                                                    seq_to_idx: Dict[int, int], ctx):
+    """Trace-frame variant of `_compute_call_execution_scope_range`.
+
+    The frame gives the real callee instance (recursion/loops/nested calls are
+    distinguished); the AST funcid filter in `_collect_func_body_scope_rows`
+    still decides which records belong to the callee body.
+    """
+    frames = _trace_frames_for_ctx(ctx)
+    if not frames:
+        return None
+    try:
+        idx = seq_to_idx.get(int(call_seq))
+    except Exception:
+        return None
+    if not isinstance(idx, int) or not (0 <= idx < len(recs)):
+        return None
+    rec = recs[idx] or {}
+    call_path = (rec.get('path') or '').strip()
+    call_line = rec.get('line')
+    fr = _callee_frame_for_call(frames, int(call_seq), call_path, call_line)
+    if fr is None:
+        return None
+    try:
+        end_seq = int(fr.get('end_seq') or frames.get('max_seq') or fr.get('begin_seq'))
+    except Exception:
+        return None
+    stop_idx = seq_to_idx.get(end_seq)
+    return {
+        'start_seq': int(call_seq),
+        'end_seq': int(end_seq),
+        'call_loc': (call_path, int(call_line)),
+        'start_rec_index': int(idx),
+        'stop_rec_index': int(stop_idx) if isinstance(stop_idx, int) else None,
+        'stop_seq': int(end_seq),
+        'stop_by': 'frame_call',
+        'callee_frame': fr,
+    }
+
+
+def _pick_method_id_by_frame_entry(callee_frame, candidate_ids, ctx):
+    """Pick the callee AST def by matching the frame's callee entry location."""
+    if not isinstance(callee_frame, dict) or not candidate_ids:
+        return None
+    entry_path = (callee_frame.get('entry_path') or '').strip()
+    entry_line = callee_frame.get('entry_line')
+    if not entry_path:
+        entry_func = (callee_frame.get('func') or '').strip().lower()
+        if not entry_func:
+            return None
+        nodes = ctx.get('nodes') or {}
+        hits = []
+        for mid in candidate_ids:
+            try:
+                nm = ((nodes.get(int(mid)) or {}).get('name') or '').strip().lower()
+            except Exception:
+                nm = ''
+            if nm == entry_func:
+                hits.append(mid)
+        return hits[0] if len(hits) == 1 else None
+    want = _norm_trace_path(entry_path)
+    same_path = []
+    for mid in candidate_ids:
+        try:
+            pr = resolve_node_file_line(mid, ctx)
+        except Exception:
+            pr = None
+        if not pr:
+            continue
+        p, ln = pr
+        if _norm_trace_path(p) != want:
+            continue
+        same_path.append((mid, ln))
+    if not same_path:
+        return None
+    if entry_line is not None:
+        try:
+            entry_line_i = int(entry_line)
+        except Exception:
+            entry_line_i = None
+        if entry_line_i is not None:
+            for mid, ln in same_path:
+                try:
+                    if int(ln) == entry_line_i:
+                        return mid
+                except Exception:
+                    continue
+    return same_path[0][0]
+
+
 def _compute_call_execution_scope_range(*, call_seq: int, recs: List[dict], seq_to_idx: Dict[int, int]):
     try:
         call_seq_i = int(call_seq)
@@ -717,16 +866,25 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
 
     cfg = load_app_config(config_path=os.path.join(os.path.abspath(os.getcwd()), 'config.json'), base_dir=os.getcwd())
     trace_path = (ctx.get('trace_path') if isinstance(ctx, dict) else None) or cfg.find_input_file('trace.log')
-    def_id = pick_method_id(call_seq_i, cand_defs, ctx, trace_path)
-    if def_id is None:
+    # S45: the trace frame tree decides which dynamic callee instance this call
+    # reaches (recursion / loops / nested same-site calls); the AST funcid
+    # filter in _collect_func_body_scope_rows still decides the callee body.
+    scope_range = _compute_call_execution_scope_range_from_frames(
+        call_seq=call_seq_i, recs=recs, seq_to_idx=seq_to_idx, ctx=ctx,
+    )
+    if scope_range:
+        def_id = _pick_method_id_by_frame_entry(scope_range.get('callee_frame'), cand_defs, ctx)
+        if def_id is None:
+            def_id = pick_method_id(call_seq_i, cand_defs, ctx, trace_path)
+    else:
+        def_id = pick_method_id(call_seq_i, cand_defs, ctx, trace_path)
+        if def_id is not None:
+            scope_range = _compute_call_execution_scope_range(call_seq=call_seq_i, recs=recs, seq_to_idx=seq_to_idx)
+    if def_id is None or not scope_range:
         return None
     try:
         def_id_i = int(def_id)
     except Exception:
-        return None
-
-    scope_range = _compute_call_execution_scope_range(call_seq=call_seq_i, recs=recs, seq_to_idx=seq_to_idx)
-    if not scope_range:
         return None
 
     rows, def_seq = _collect_func_body_scope_rows(
