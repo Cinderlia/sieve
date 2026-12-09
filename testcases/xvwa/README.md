@@ -43,7 +43,7 @@ network access. The download `RUN` uses the host network, which requires
 proxy, pass it as a build arg too.
 
 ```console
-$ export PROXY=http://127.0.0.1:1081
+$ export PROXY=<your-proxy-url>
 $ docker build --allow network.host \
       --build-arg http_proxy=$PROXY \
       --build-arg https_proxy=$PROXY \

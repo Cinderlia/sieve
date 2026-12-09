@@ -1,0 +1,23 @@
+{
+  "requestsFound": {
+    "GET http://127.0.0.1/dvwa/vulnerabilities/sqli/index.php?id=1&Submit=Submit ": {
+      "_id": 1,
+      "_urlstr": "http://127.0.0.1/dvwa/vulnerabilities/sqli/index.php?id=1&Submit=Submit",
+      "_url": "http://127.0.0.1/dvwa/vulnerabilities/sqli/index.php?id=1&Submit=Submit",
+      "_resourceType": "document",
+      "_method": "GET",
+      "_postData": "",
+      "_headers": {},
+      "attempts": 0,
+      "processed": 0,
+      "from": "urlOrTxtImport",
+      "key": "GET http://127.0.0.1/dvwa/vulnerabilities/sqli/index.php?id=1&Submit=Submit ",
+      "_cookieData": "security=low"
+    }
+  },
+  "seedRequestsFound": {},
+  "inputSet": [
+    "id=1",
+    "Submit=Submit"
+  ]
+}

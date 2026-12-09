@@ -18,12 +18,14 @@ DVWA is pinned to master commit `502ac150ce37c20ca6e04cab7c5ca959f315f2d0`.
 | `patch_checktoken.py` | Adds `return true;` to `checkToken()`, disabling CSRF tokens. |
 | `entrypoint.sh` | Starts MySQL, Apache and Xvfb when the container starts. |
 | `configs/` | Project configs; copied to `/home/sv/dvwa/` (witcher, symex, initial_url). |
+| `request_data.json` | Pre-generated request data for the SQLi page (no session cookie, `security=low`); copied to `/home/sv/dvwa/`. |
 
 The image contains:
 
 - `/app/dvwa` — DVWA source
 - `/home/sv/dvwa/AST` — pre-generated AST (`nodes.csv`, `rels.csv`, `cpg_edges.csv`)
 - `/home/sv/dvwa/*.json` — project configs
+- `/home/sv/dvwa/request_data.json` — ready-to-fuzz request data (SQLi page)
 
 DVWA's tables are already installed (`dvwa.sql` is loaded at build time), so the
 image is usable on first start — there is no setup step. `setup.php` is still
@@ -43,7 +45,7 @@ network access. The download `RUN` uses the host network, which requires
 proxy, pass it as a build arg too.
 
 ```console
-$ export PROXY=http://127.0.0.1:1081
+$ export PROXY=<your-proxy-url>
 $ docker build --allow network.host \
       --build-arg http_proxy=$PROXY \
       --build-arg https_proxy=$PROXY \
@@ -66,9 +68,36 @@ database is already installed, so this is enough; security level is `low`.
 
 ## Fuzzing
 
+`request_data.json` is already in place (SQLi page, `security=low`, no session
+cookie), so the project logs in by itself and starts fuzzing without a crawl.
+
+1. Configure the LLM in `/home/sv/dvwa/.env` (or through the same variables in
+   the environment), then enter the container:
+
+   ```console
+   $ docker exec -it dvwa su - sv      # activates the sieve virtualenv
+   $ cd /home/sv/dvwa
+   $ cat > .env <<'EOF'
+   API_KEY=...
+   BASE_URL=...
+   MODEL=...
+   EOF
+   ```
+
+2. Start the campaign. The `p` alias is `python -m witcher` with an affinity
+   computed from the container IP:
+
+   ```console
+   $ p --testver SIEVE
+   ```
+
+   Without the alias this is `python -m witcher --testver SIEVE`.
+
+To crawl a fresh `request_data.json` instead of using the shipped one:
+
 ```console
-$ docker exec -it dvwa su - sv      # activates the sieve virtualenv
-$ cd /home/sv/dvwa
+$ python3 /helpers/initial_url/main.py http://127.0.0.1/dvwa/ ./ /app/dvwa/ \
+    --start-crawler --no-headless --timeout 4h --xvfb
 ```
 
 ## Notes

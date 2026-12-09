@@ -135,3 +135,6 @@ __pycache__
 
 # 本地审计草稿（不进 git）
 /base/witcher/AUDIT_TODO.md
+
+# DVWA OOTB request data (test input shipped with the testcase)
+!/testcases/dvwa/request_data.json

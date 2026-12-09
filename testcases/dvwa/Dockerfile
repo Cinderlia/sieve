@@ -73,6 +73,7 @@ RUN set -eux; \
 
 # --- working directory, sample configs and pre-generated AST ----------------
 COPY configs/ /home/sv/dvwa/
+COPY request_data.json /home/sv/dvwa/request_data.json
 RUN set -eux; \
     mkdir -p /home/sv/dvwa/AST; \
     cd /home/sv/dvwa/AST; \
