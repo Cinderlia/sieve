@@ -416,6 +416,54 @@ def count_tree_nodes(node) -> int:
     return n
 
 
+def _build_frame_scope_children(
+    *,
+    start_seq: int,
+    ctx: dict,
+    recv_obj: str,
+    include_this: bool,
+    target_prop: str,
+    debug_key: str,
+):
+    """Same-object call-frame instances -> flat scope nodes (S53).
+
+    Returns ``None`` when the run has no trace frames (caller falls back to the
+    legacy name+call_id walker).
+    """
+    recs = ctx.get("trace_index_records") or []
+    seq_to_idx = ctx.get("trace_seq_to_index") or {}
+    start_idx = seq_to_idx.get(int(start_seq))
+    if not isinstance(start_idx, int):
+        return None
+    names = {_strip_dollar(recv_obj)}
+    if include_this:
+        names.add("this")
+    seed = ast_var.resolve_object_scope(ctx=ctx, start_idx=int(start_idx), obj_names=names)
+    if seed is None:
+        return None
+    matches = ast_var.select_object_call_frames(
+        frames=seed["frames"], recs=seed["recs"], frame_id=seed["frame_id"],
+        obj_names=seed["names"], min_seqs=seed["min_seqs"],
+        frames_of=seed["frames_of"], ctx=ctx)
+    out = []
+    for m in matches:
+        scope_locs, loc_taints, _ = _expand_method_call_scope(
+            int(m["node_id"]), int(m["call_seq"]), ctx, debug_key=debug_key)
+        out.append({
+            "call_id": int(m["node_id"]),
+            "call_seq": int(m["call_seq"]),
+            "frame_id": int(m["fid"]),
+            "depth": int(m["depth"]),
+            "receiver": m["receiver"],
+            "scope_locs": scope_locs,
+            "loc_taints": loc_taints,
+            "children": [],
+            "has_target": True if not target_prop else scope_has_this_prop(
+                loc_taints, ctx, prop=target_prop),
+        })
+    return out
+
+
 def expand_receiver_method_scopes(
     *,
     start_seq: int,
@@ -455,10 +503,18 @@ def expand_receiver_method_scopes(
         return [], [], {}, {}
 
     scope_recs, base_locs, stop_info = ast_var.collect_scope_recs_and_locs(start_idx=int(start_idx), funcid=int(funcid), ctx=ctx)
-    recv_names = {recv_obj}
-    if include_this_calls_in_base_scope:
-        recv_names.add("this")
-    initial_calls = collect_method_calls_from_recs(scope_recs, nodes, children_of, recv_names=recv_names)
+    frame_children = _build_frame_scope_children(
+        start_seq=int(start_seq_i), ctx=ctx, recv_obj=recv_obj,
+        include_this=include_this_calls_in_base_scope,
+        target_prop=target_prop, debug_key=debug_key)
+    scope_mode = "frames" if frame_children is not None else "legacy"
+    if frame_children is None:
+        recv_names = {recv_obj}
+        if include_this_calls_in_base_scope:
+            recv_names.add("this")
+        initial_calls = collect_method_calls_from_recs(scope_recs, nodes, children_of, recv_names=recv_names)
+    else:
+        initial_calls = list(frame_children)
     root = {
         "call_id": None,
         "call_seq": int(start_seq_i),
@@ -467,15 +523,18 @@ def expand_receiver_method_scopes(
         "children": [],
         "has_target": True,
     }
-    seen_call_ids: Set[int] = set()
-    root["children"] = build_scope_tree_for_calls(
-        initial_calls,
-        ctx,
-        target_prop=target_prop,
-        seen_call_ids=seen_call_ids,
-        ref_seq=int(start_seq_i),
-        debug_key=debug_key,
-    )
+    if frame_children is None:
+        seen_call_ids: Set[int] = set()
+        root["children"] = build_scope_tree_for_calls(
+            initial_calls,
+            ctx,
+            target_prop=target_prop,
+            seen_call_ids=seen_call_ids,
+            ref_seq=int(start_seq_i),
+            debug_key=debug_key,
+        )
+    else:
+        root["children"] = frame_children
     if prune_to_target:
         kept = []
         for ch in list(root.get("children") or []):
@@ -492,6 +551,7 @@ def expand_receiver_method_scopes(
         "funcid": int(funcid),
         "stop_by": stop_info.get("stop_by"),
         "stop_index": stop_info.get("stop_index"),
+        "scope_mode": scope_mode,
         "initial_calls_count": int(len(initial_calls)),
         "expanded_scope_nodes": int(count_tree_nodes(root)),
         "base_locs_unique": int(len(base_locs or [])),

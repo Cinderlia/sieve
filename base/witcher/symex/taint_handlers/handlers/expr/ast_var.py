@@ -603,12 +603,12 @@ def _norm_trace_path(p):
     return v.lstrip('/')
 
 
-def _frame_call_receiver(frames, frame, recs, ctx):
-    """(receiver, method) of the AST_METHOD_CALL recorded at a frame's site."""
+def _frame_call_site(frames, frame, recs, ctx):
+    """(node_id, receiver, method) of the AST_METHOD_CALL recorded at a frame's site."""
     site_path = (frame.get('site_path') or '').strip()
     site_line = frame.get('site_line')
     if not site_path or site_line is None:
-        return None, None
+        return None, None, None
     nodes = ctx.get('nodes') or {}
     children_of = ctx.get('children_of') or {}
     want = _norm_trace_path(site_path)
@@ -623,27 +623,33 @@ def _frame_call_receiver(frames, frame, recs, ctx):
             if (nodes.get(int(nid)) or {}).get('type') != 'AST_METHOD_CALL':
                 continue
             if _method_call_recv_name is None:
-                continue
+                return None, None, None
             recv, name = _method_call_recv_name(int(nid), nodes, children_of)
-            return recv, name
-    return None, None
+            return int(nid), recv, name
+    return None, None, None
 
 
-def _collect_object_call_recs(*, frames, recs, frame_id, obj_names, min_seqs,
+def _frame_call_receiver(frames, frame, recs, ctx):
+    """(receiver, method) of the AST_METHOD_CALL recorded at a frame's site."""
+    _nid, recv, name = _frame_call_site(frames, frame, recs, ctx)
+    return recv, name
+
+
+def select_object_call_frames(*, frames, recs, frame_id, obj_names, min_seqs,
                               frames_of, ctx):
-    """Whole bodies of same-object call frames inside a frame-instance scope.
+    """Same-object call-frame instances inside a frame-instance scope, by depth.
 
-    Returns ``(extra_recs, meta)``.  Call frames are selected by their trace
-    instance (so loops/recursion each contribute once) and by receiver name;
-    calls nested inside an already-included same-object frame may use `$this`.
+    Each item: ``{frame, fid, node_id, receiver, name, call_seq, begin, end,
+    depth}``.  Trace picks the instances (loops/recursion included), AST names
+    the receiver; calls nested in an already-matched frame may use ``$this``.
     """
     from branch_selector.trace.trace_frames import frame_span
     if frame_id is None:
-        return [], []
+        return []
     names = set(obj_names or ())
     span = frame_span(frames, frame_id)
     if not names or not span:
-        return [], []
+        return []
     enclosing_begin, enclosing_end = int(span[0]), int(span[1])
     cands = []
     for f in (frames.get('frames') or []):
@@ -670,25 +676,66 @@ def _collect_object_call_recs(*, frames, recs, frame_id, obj_names, min_seqs,
             continue
         if int(fspan[0]) < enclosing_begin or int(fspan[1]) > enclosing_end:
             continue
-        cands.append((len(chain), chain, f))
-    cands.sort(key=lambda x: x[0])
-    matched = set()
-    seen_recs = set()
-    out = []
-    meta = []
-    for chain_depth, chain, f in cands:
-        if chain_depth > _OBJ_CALL_MAX_DEPTH:
+        if len(chain) > _OBJ_CALL_MAX_DEPTH:
             continue
+        cands.append((len(chain), chain, f, fspan))
+    cands.sort(key=lambda x: (x[0], int(x[2].get('begin_seq') or 0)))
+    matched = set()
+    out = []
+    for chain_depth, chain, f, fspan in cands:
         fid = int(f.get('id'))
         eff_names = set(names)
         if any(int(a) in matched for a in chain):
             eff_names.add('this')
-        recv, cname = _frame_call_receiver(frames, f, recs, ctx)
-        if not recv or recv not in eff_names:
+        nid, recv, cname = _frame_call_site(frames, f, recs, ctx)
+        if nid is None or not recv or recv not in eff_names:
             continue
         matched.add(fid)
-        fspan = frame_span(frames, fid)
-        b, e = int(fspan[0]), int(fspan[1])
+        out.append({
+            'frame': f, 'fid': fid, 'node_id': int(nid), 'receiver': recv,
+            'name': cname, 'call_seq': int(f.get('begin_seq') or 0),
+            'begin': int(fspan[0]), 'end': int(fspan[1]), 'depth': chain_depth,
+        })
+    return out
+
+
+def resolve_object_scope(*, ctx, start_idx, obj_names):
+    """Resolve the frame instance/aliases of the record at ``start_idx``."""
+    frames = _ctx_trace_frames(ctx)
+    recs = ctx.get('trace_index_records') if isinstance(ctx, dict) else None
+    if (frames is None or not isinstance(recs, list) or not isinstance(start_idx, int)
+            or not (0 <= int(start_idx) < len(recs))):
+        return None
+    min_seqs, frames_of = _rec_frame_index(frames, recs, ctx)
+    start_seq = min_seqs[int(start_idx)]
+    if start_seq is None:
+        return None
+    frame_id = _innermost_frame_id(frames, start_seq)
+    frame = _frame_obj(frames, frame_id) if frame_id is not None else {}
+    names = _collect_alias_names(
+        frames=frames, frame=frame, obj_names=obj_names, recs=recs,
+        min_seqs=min_seqs, frames_of=frames_of, ctx=ctx, start_seq=start_seq)
+    return {
+        'frames': frames, 'recs': recs, 'min_seqs': min_seqs,
+        'frames_of': frames_of, 'frame_id': frame_id, 'frame': frame,
+        'names': names, 'start_seq': start_seq,
+    }
+
+
+def _collect_object_call_recs(*, frames, recs, frame_id, obj_names, min_seqs,
+                              frames_of, ctx):
+    """Whole bodies of same-object call frames inside a frame-instance scope.
+
+    Returns ``(extra_recs, meta)``.
+    """
+    matches = select_object_call_frames(
+        frames=frames, recs=recs, frame_id=frame_id, obj_names=obj_names,
+        min_seqs=min_seqs, frames_of=frames_of, ctx=ctx)
+    seen_recs = set()
+    out = []
+    meta = []
+    for m in matches:
+        fid, b, e = m['fid'], m['begin'], m['end']
         for i in range(len(recs)):
             ms = min_seqs[i]
             if ms is None or ms < b or ms > e:
@@ -699,8 +746,8 @@ def _collect_object_call_recs(*, frames, recs, frame_id, obj_names, min_seqs,
                 seen_recs.add(id(recs[i]))
                 out.append(recs[i])
         meta.append({
-            'frame_id': fid, 'receiver': recv, 'name': cname,
-            'begin': b, 'end': e, 'depth': chain_depth,
+            'frame_id': fid, 'receiver': m['receiver'], 'name': m['name'],
+            'begin': b, 'end': e, 'depth': m['depth'],
         })
     return out, meta
 
@@ -1244,22 +1291,13 @@ def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict, obj_n
     scope_recs, locs, stop_info = _collect_scope_recs_and_locs_raw(start_idx=start_idx, funcid=funcid, ctx=ctx)
     use_frames = _ctx_trace_frames(ctx) is not None
     if use_frames and obj_names:
-        frames = _ctx_trace_frames(ctx)
-        recs = ctx.get('trace_index_records') if isinstance(ctx, dict) else None
-        if (isinstance(recs, list) and isinstance(start_idx, int)
-                and 0 <= int(start_idx) < len(recs)):
+        seed = resolve_object_scope(ctx=ctx, start_idx=start_idx, obj_names=obj_names)
+        if seed is not None:
             try:
-                min_seqs, frames_of = _rec_frame_index(frames, recs, ctx)
-                start_seq = min_seqs[int(start_idx)]
-                frame_id = _innermost_frame_id(frames, start_seq)
-                frame = _frame_obj(frames, frame_id) if frame_id is not None else {}
-                names = _collect_alias_names(
-                    frames=frames, frame=frame, obj_names=obj_names, recs=recs,
-                    min_seqs=min_seqs, frames_of=frames_of, ctx=ctx,
-                    start_seq=start_seq)
                 extra, obj_meta = _collect_object_call_recs(
-                    frames=frames, recs=recs, frame_id=frame_id, obj_names=names,
-                    min_seqs=min_seqs, frames_of=frames_of, ctx=ctx)
+                    frames=seed['frames'], recs=seed['recs'], frame_id=seed['frame_id'],
+                    obj_names=seed['names'], min_seqs=seed['min_seqs'],
+                    frames_of=seed['frames_of'], ctx=ctx)
                 if extra:
                     have = set(id(r) for r in (scope_recs or []))
                     for rec in extra:
@@ -1273,7 +1311,7 @@ def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict, obj_n
                     locs = list(dict.fromkeys(locs))
                 stop_info = dict(stop_info or {})
                 stop_info['object_calls'] = obj_meta
-                stop_info['object_names'] = sorted(names)
+                stop_info['object_names'] = sorted(seed['names'])
             except Exception as ex:
                 stop_info = dict(stop_info or {})
                 stop_info['object_scope_error'] = repr(ex)

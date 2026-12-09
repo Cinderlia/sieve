@@ -142,46 +142,6 @@ def _start_seq_for_scope(taint) -> Optional[int]:
     return start_seq
 
 
-def _method_call_recv_name(call_id: int, nodes, children_of) -> Tuple[str, str]:
-    """Return `(receiver_name, method_name)` extracted from an `AST_METHOD_CALL` node."""
-    def recv_name(expr_id: int) -> str:
-        nx = nodes.get(expr_id) or {}
-        tt = (nx.get('type') or '').strip()
-        if tt == 'AST_VAR':
-            ss = get_string_children(expr_id, children_of, nodes)
-            v = ss[0][1] if ss else ''
-            if v:
-                return v
-        if tt in ('AST_PROP', 'AST_DIM'):
-            v = (find_first_var_string(expr_id, children_of, nodes) or '').strip()
-            if v:
-                return v
-        v = (nx.get('code') or nx.get('name') or '').strip()
-        if v.startswith('$'):
-            v = v[1:]
-        if '->' in v:
-            v = v.split('->', 1)[0].strip()
-        if '(' in v:
-            v = v.split('(', 1)[0].strip()
-        return v
-
-    recv = ''
-    name = ''
-    ch = list(children_of.get(call_id, []) or [])
-    ch.sort(key=lambda x: (nodes.get(x) or {}).get('childnum') if (nodes.get(x) or {}).get('childnum') is not None else 10**9)
-    for c in ch:
-        nx = nodes.get(c) or {}
-        if not recv and nx.get('type') not in ('AST_ARG_LIST',) and nx.get('labels') != 'string' and nx.get('type') != 'string':
-            recv = recv_name(int(c))
-        if not name and (nx.get('labels') == 'string' or nx.get('type') == 'string'):
-            v = (nx.get('code') or nx.get('name') or '').strip()
-            if v:
-                name = v
-        if recv and name:
-            break
-    return _strip_dollar(recv), name
-
-
 def _prop_base_prop(prop_id: int, nodes, children_of) -> Tuple[str, str]:
     """Return `(base_var, prop_name)` extracted from an `AST_PROP` node."""
     base = ''
@@ -238,273 +198,6 @@ def _min_seq_from_rec(rec) -> Optional[int]:
         return int(min(int(x) for x in seqs))
     except Exception:
         return None
-
-
-def _collect_method_calls_from_recs(recs, nodes, children_of, *, recv: str) -> List[Tuple[int, int]]:
-    """Collect `(call_id, call_seq)` method calls in records whose receiver matches `recv`."""
-    out = []
-    seen = set()
-    want = (recv or '').strip()
-    if not want:
-        return out
-    for rec in recs or []:
-        call_seq = _min_seq_from_rec(rec)
-        if call_seq is None:
-            continue
-        for nid in (rec or {}).get('node_ids') or []:
-            nx = nodes.get(nid) or {}
-            if (nx.get('type') or '').strip() != 'AST_METHOD_CALL':
-                continue
-            try:
-                call_id = int(nid)
-            except Exception:
-                continue
-            if call_id in seen:
-                continue
-            r, _ = _method_call_recv_name(call_id, nodes, children_of)
-            if r != want:
-                continue
-            seen.add(call_id)
-            out.append((call_id, call_seq))
-    return out
-
-
-def _collect_this_method_calls_from_loc_taints(
-    loc_taints,
-    ctx,
-    *,
-    seen_call_ids: Set[int],
-    scope_min_seq: Optional[int] = None,
-    scope_max_seq: Optional[int] = None,
-    ref_seq: Optional[int] = None,
-) -> List[Tuple[int, int]]:
-    """Collect `(call_id, call_seq)` for `this` receiver calls near TRACE_LOC taints."""
-    out = []
-    seen_local = set()
-    nodes = ctx.get('nodes') or {}
-    children_of = ctx.get('children_of') or {}
-    recs = ctx.get('trace_index_records') or []
-    seq_to_idx = ctx.get('trace_seq_to_index') or {}
-    groups_by_loc = None
-    pick_seq_by_ref = None
-    try:
-        from llm_utils.prompts.prompt_utils import ensure_seq_groups_by_loc as _ensure_seq_groups_by_loc
-        from llm_utils.prompts.prompt_utils import pick_seq_by_ref as _pick_seq_by_ref
-
-        groups_by_loc = _ensure_seq_groups_by_loc(ctx)
-        pick_seq_by_ref = _pick_seq_by_ref
-    except Exception:
-        groups_by_loc = None
-        pick_seq_by_ref = None
-    for lt in loc_taints or []:
-        try:
-            s = int((lt or {}).get('seq'))
-        except Exception:
-            continue
-        idx = seq_to_idx.get(s)
-        if not isinstance(idx, int) or idx < 0 or idx >= len(recs):
-            continue
-        rec = recs[idx] or {}
-        call_seq = int(s)
-        call_path = (rec.get('path') or '').strip()
-        call_line = rec.get('line')
-        try:
-            call_line_i = int(call_line) if call_line is not None else None
-        except Exception:
-            call_line_i = None
-        for nid in rec.get('node_ids') or []:
-            nx = nodes.get(nid) or {}
-            if (nx.get('type') or '').strip() != 'AST_METHOD_CALL':
-                continue
-            try:
-                call_id = int(nid)
-            except Exception:
-                continue
-            if call_id in seen_call_ids or call_id in seen_local:
-                continue
-            r, _ = _method_call_recv_name(call_id, nodes, children_of)
-            if r != 'this':
-                continue
-            if (
-                pick_seq_by_ref is not None
-                and groups_by_loc is not None
-                and call_path
-                and call_line_i is not None
-                and ref_seq is not None
-            ):
-                groups_all = list(groups_by_loc.get((call_path, int(call_line_i))) or [])
-                if groups_all:
-                    groups = groups_all
-                    if scope_min_seq is not None or scope_max_seq is not None:
-                        g2 = []
-                        for g in groups_all:
-                            try:
-                                gmin = int(g.get('min'))
-                                gmax = int(g.get('max'))
-                            except Exception:
-                                continue
-                            if scope_min_seq is not None and gmax < int(scope_min_seq):
-                                continue
-                            if scope_max_seq is not None and gmin > int(scope_max_seq):
-                                continue
-                            g2.append(g)
-                        if g2:
-                            groups = g2
-                    picked = pick_seq_by_ref(groups, int(ref_seq), prefer='backward')
-                    if picked is not None:
-                        call_seq = int(picked)
-            seen_local.add(call_id)
-            out.append((call_id, call_seq))
-    return out
-
-
-def _expand_method_call_scope(call_id: int, call_seq: int, ctx, *, debug_key: str) -> Tuple[List[str], List[dict], dict]:
-    """Expand a method call taint to its scope locators and trace-location taints."""
-    nodes = ctx.get('nodes') or {}
-    children_of = ctx.get('children_of') or {}
-    parent_of = ctx.get('parent_of') or {}
-    top_id_to_file = ctx.get('top_id_to_file') or {}
-    recs = ctx.get('trace_index_records') or []
-    seq_to_idx = ctx.get('trace_seq_to_index') or {}
-    calls_edges_union = ctx.get('calls_edges_union')
-    dbg_local = {'_': []}
-    dbg_ctx = ctx.get('debug')
-    if isinstance(dbg_ctx, dict):
-        dbg_local = dbg_ctx
-    ctx2 = {
-        'nodes': nodes,
-        'children_of': children_of,
-        'parent_of': parent_of,
-        'top_id_to_file': top_id_to_file,
-        'trace_index_records': recs,
-        'trace_seq_to_index': seq_to_idx,
-        'calls_edges_union': calls_edges_union,
-        'debug': dbg_local,
-        'result_set': [],
-        'llm_enabled': bool(ctx.get('llm_enabled')),
-        '_llm_disable_nested_this_calls': True,
-    }
-    call_taint = {'id': int(call_id), 'type': 'AST_METHOD_CALL', 'seq': int(call_seq)}
-    call_res = ast_method_call.process_call_like(call_taint, ctx2, debug_key=debug_key)
-    loc_taints = call_res[0] if (isinstance(call_res, list) and call_res and isinstance(call_res[0], list)) else []
-    scope_locs = []
-    seen = set()
-    for lt in loc_taints or []:
-        if not isinstance(lt, dict):
-            continue
-        p = (lt.get('path') or '').strip()
-        ln = lt.get('line')
-        if not p or ln is None:
-            continue
-        try:
-            ln_i = int(ln)
-        except Exception:
-            continue
-        loc = f"{p}:{ln_i}"
-        if loc in seen:
-            continue
-        seen.add(loc)
-        seq = lt.get('seq')
-        try:
-            seq_i = int(seq) if seq is not None else None
-        except Exception:
-            seq_i = None
-        item = {'path': p, 'line': ln_i, 'loc': loc}
-        if seq_i is not None:
-            item['seq'] = int(seq_i)
-        scope_locs.append(item)
-    return scope_locs, loc_taints, ctx2
-
-
-def _build_scope_tree_for_calls(calls, ctx, *, target_prop: str, seen_call_ids: Set[int]) -> List[dict]:
-    """Build a call-scope tree by recursively expanding `this`-receiver method calls."""
-    out = []
-    for call_id, call_seq in calls or []:
-        try:
-            cid = int(call_id)
-            csq = int(call_seq)
-        except Exception:
-            continue
-        if cid in seen_call_ids:
-            continue
-        seen_call_ids.add(cid)
-        scope_locs, loc_taints, _ = _expand_method_call_scope(cid, csq, ctx, debug_key='ast_prop_expand')
-        node = {
-            'call_id': cid,
-            'call_seq': csq,
-            'scope_locs': scope_locs,
-            'loc_taints': loc_taints,
-            'children': [],
-            'has_target': _scope_has_this_prop(loc_taints, ctx, prop=target_prop),
-        }
-        if loc_taints:
-            smin = None
-            smax = None
-            for lt in loc_taints:
-                try:
-                    ss = int((lt or {}).get('seq'))
-                except Exception:
-                    continue
-                if smin is None or ss < smin:
-                    smin = ss
-                if smax is None or ss > smax:
-                    smax = ss
-            next_calls = _collect_this_method_calls_from_loc_taints(
-                loc_taints,
-                ctx,
-                seen_call_ids=seen_call_ids,
-                scope_min_seq=smin,
-                scope_max_seq=smax,
-                ref_seq=(ctx.get('_llm_ref_seq') or ctx.get('input_seq')),
-            )
-            if next_calls:
-                node['children'] = _build_scope_tree_for_calls(next_calls, ctx, target_prop=target_prop, seen_call_ids=seen_call_ids)
-        out.append(node)
-    return out
-
-
-def _prune_scope_tree(node, *, target_prop: str) -> bool:
-    """Prune a scope tree in place to keep only branches that reach the target prop."""
-    keep = bool(node.get('has_target'))
-    kept_children = []
-    for ch in node.get('children') or []:
-        if _prune_scope_tree(ch, target_prop=target_prop):
-            kept_children.append(ch)
-            keep = True
-    node['children'] = kept_children
-    node['has_target'] = keep
-    return keep
-
-
-def _collect_kept_scope_locs(node, out: List[str]) -> None:
-    """Collect scope locators from kept children into `out` (depth-first)."""
-    for ch in node.get('children') or []:
-        for loc in ch.get('scope_locs') or []:
-            out.append(loc)
-        _collect_kept_scope_locs(ch, out)
-
-
-def _collect_scope_markers(node, out: List[dict]) -> None:
-    """Collect `FUNCTION_SCOPE_START/END` marker locators from a scope tree."""
-    for ch in node.get('children') or []:
-        scope = ch.get('scope_locs') or []
-        if scope:
-            st = scope[0]
-            ed = scope[-1]
-            st_loc = st.get('loc') if isinstance(st, dict) else (st if isinstance(st, str) else None)
-            ed_loc = ed.get('loc') if isinstance(ed, dict) else (ed if isinstance(ed, str) else None)
-            if st_loc and ed_loc:
-                out.append({'kind': 'function_scope', 'start': st_loc, 'end': ed_loc})
-        _collect_scope_markers(ch, out)
-
-
-def _count_tree_nodes(node) -> int:
-    """Return the number of nodes in the scope tree (excluding the root)."""
-    n = 0
-    for ch in node.get('children') or []:
-        n += 1
-        n += _count_tree_nodes(ch)
-    return n
 
 
 def _collect_initial_scope_from_start(
@@ -761,31 +454,21 @@ def tmp_render_ast_prop_scope_block(taint, ctx, *, max_depth: int = 6) -> Tuple[
 
     children_of = ctx.get('children_of') or {}
     scope_recs, initial_locs, stop_info = _collect_initial_scope_from_start(start_idx=int(start_idx), funcid=int(funcid), ctx=ctx)
-    initial_calls = _collect_method_calls_from_recs(scope_recs, nodes, children_of, recv=obj)
-
-    root = {
-        'call_id': None,
-        'call_seq': int(start_seq),
-        'scope_locs': list(initial_locs),
-        'loc_taints': [{'type': 'TRACE_LOC', 'seq': _min_seq_from_rec(r)} for r in scope_recs if _min_seq_from_rec(r) is not None],
-        'children': [],
-        'has_target': False,
-    }
-    seen_call_ids: Set[int] = set()
-    root['children'] = _build_scope_tree_for_calls(
-        initial_calls,
-        ctx,
+    include_this = bool(this_scope.is_this_receiver_taint(taint))
+    _base_locs, kept_scope_locs, root, scope_stats = this_scope.expand_receiver_method_scopes(
+        start_seq=int(start_seq),
+        ctx=ctx,
+        recv_obj=obj,
         target_prop=prop,
-        seen_call_ids=seen_call_ids,
+        include_this_calls_in_base_scope=include_this,
+        prune_to_target=True,
+        debug_key='ast_prop_tmp_scope',
     )
-    for ch in list(root.get('children') or []):
-        _prune_scope_tree(ch, target_prop=prop)
-    root['children'] = [ch for ch in (root.get('children') or []) if ch.get('has_target')]
-
-    kept_locs = []
-    _collect_kept_scope_locs(root, kept_locs)
+    root = root or {'children': []}
+    kept_locs = list(kept_scope_locs or [])
+    initial_calls = list(root.get('children') or [])
     markers = []
-    _collect_scope_markers(root, markers)
+    this_scope.collect_scope_markers(root, markers)
 
     locs = []
     seen = set()
@@ -805,11 +488,12 @@ def tmp_render_ast_prop_scope_block(taint, ctx, *, max_depth: int = 6) -> Tuple[
         'stop_by': stop_info.get('stop_by'),
         'stop_index': stop_info.get('stop_index'),
         'initial_calls_count': int(len(initial_calls)),
-        'expanded_scope_nodes': int(_count_tree_nodes(root)),
+        'expanded_scope_nodes': int(this_scope.count_tree_nodes(root)),
         'kept_locs_total': int(len(kept_locs)),
         'kept_locs_unique': int(_count_unique_locs(kept_locs)),
         'locs_total': int(len(locs)),
         'markers_count': int(len(markers)),
+        'scope_mode': scope_stats.get('scope_mode'),
     }
 
     try:
