@@ -1,6 +1,7 @@
 import stat
 import os
 import atexit
+import threading
 import shlex
 import sys
 import base64
@@ -34,6 +35,19 @@ from collections import Counter
 
 WITCH_FAIL = "[\033[31mWitcher\033[0m]"
 WITCH_GO = "[\033[32mWitcher\033[0m]"
+
+# Audit S41: keep fuzzer logs bounded and drop per-exec debug noise before archiving.
+LOG_TRIM_INTERVAL_SEC = 30
+LOG_ERR_TRIM_ABOVE = 32 * 1024 * 1024
+LOG_ERR_TRIM_KEEP = 4 * 1024 * 1024
+LOG_OUT_TRIM_ABOVE = 64 * 1024 * 1024
+LOG_OUT_TRIM_KEEP = 2 * 1024 * 1024
+LOG_ERR_FINAL_KEEP = 24 * 1024 * 1024
+LOG_OUT_FINAL_KEEP = 4 * 1024 * 1024
+
+# Audit S42: PHP truncates request arrays above max_input_vars, silently weakening mutations.
+PHP_MAX_INPUT_VARS = 10000
+PHP_ERROR_REPORTING = "E_ALL & ~E_NOTICE & ~E_DEPRECATED"
 
 
 def _read_json_or(path, default):
@@ -481,6 +495,164 @@ class Witcher():
             except Exception:
                 break
 
+    # ---- audit S40-S42: XSS config gating, php.ini overrides, bounded fuzzer logs ----
+
+    def _symex_config_path(self):
+        candidates = []
+        try:
+            candidates.append(os.path.join(os.path.dirname(os.path.abspath(self.config_loc)), "symex_config.json"))
+        except Exception:
+            pass
+        try:
+            candidates.append(os.path.join(os.getcwd(), "symex_config.json"))
+        except Exception:
+            pass
+        try:
+            candidates.append(os.path.join(os.path.abspath(self.work_dir), os.pardir, "symex_config.json"))
+        except Exception:
+            pass
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        return None
+
+    def _symex_xss_enabled(self):
+        path = self._symex_config_path()
+        if not path:
+            return True
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as rf:
+                cfg = json.load(rf)
+        except Exception as ex:
+            print(f"{WITCH_FAIL} Could not read {path} to check branch_selector.enable_xss ({ex!r}); keeping XSS reflection enabled")
+            return True
+        branch = cfg.get("branch_selector")
+        if not isinstance(branch, dict) or "enable_xss" not in branch:
+            return True
+        return bool(branch.get("enable_xss"))
+
+    def _prepare_php_ini_override(self):
+        if not bool(self.jconfig.get("witcher_php_ini_override", True)):
+            return None
+        candidates = [self.jconfig.get("php_ini_path")]
+        candidates.extend(["/usr/local/lib/php.ini", "/phpsrc/lib/php.ini", "/etc/php/7.2/cgi/php.ini"])
+        src = None
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate):
+                src = candidate
+                break
+        if not src:
+            print(f"{WITCH_FAIL} No php.ini found; max_input_vars stays at the image default")
+            return None
+        out_dir = os.path.join(self.work_dir, "phpini")
+        dst = os.path.join(out_dir, "php.ini")
+        try:
+            with open(src, "r", encoding="utf-8", errors="replace") as rf:
+                base_ini = rf.read()
+            override = (
+                "\n; ---- witcher audit S42 override ----\n"
+                f"max_input_vars = {PHP_MAX_INPUT_VARS}\n"
+                f"error_reporting = {PHP_ERROR_REPORTING}\n"
+            )
+            os.makedirs(out_dir, exist_ok=True)
+            with open(dst, "w", encoding="utf-8") as wf:
+                wf.write(base_ini)
+                wf.write(override)
+            print(f"{WITCH_GO} Using php.ini override from {src} (max_input_vars={PHP_MAX_INPUT_VARS})")
+            return out_dir
+        except Exception as ex:
+            print(f"{WITCH_FAIL} Could not prepare php.ini override from {src} ({ex!r}); continuing with the image default")
+            return None
+
+    @staticmethod
+    def _is_fuzzer_log_noise(line):
+        if not line.strip():
+            return True
+        if line.lstrip().startswith(b"\x1b"):
+            return True
+        if b"\x1b[32mWitcher" in line or b"[Witcher]" in line:
+            return True
+        for pat in (
+            b"launch cnt = ",
+            b"Exiting Parent ",
+            b"SCRIPT_FILENAME=",
+            b"AFL_PRELOAD=",
+            b"LD_LIBRARY_PATH=",
+            b"in Witcher trace",
+            b"WC INSTUMENTATION",
+            b"WC Extra Instrumentation",
+            b"Starting SETUP_CGI_ENV",
+        ):
+            if pat in line:
+                return True
+        if line.startswith(b"\t") and b" = " in line:
+            return True
+        return False
+
+    def _trim_log_file(self, path, above_bytes, keep_bytes, marker):
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        if size <= above_bytes:
+            return
+        try:
+            with open(path, "rb") as rf:
+                rf.seek(max(0, size - keep_bytes))
+                tail = rf.read()
+            with open(path, "wb") as wf:
+                wf.write(marker + b"\n")
+                wf.write(tail)
+        except OSError:
+            return
+
+    def _trim_fuzzer_logs(self):
+        for path in glob.glob(os.path.join(self.work_dir, "fuzzer-*.err")):
+            self._trim_log_file(path, LOG_ERR_TRIM_ABOVE, LOG_ERR_TRIM_KEEP, b"# [witcher] trimmed: only the most recent bytes are kept")
+        for path in glob.glob(os.path.join(self.work_dir, "fuzzer-*.out")):
+            self._trim_log_file(path, LOG_OUT_TRIM_ABOVE, LOG_OUT_TRIM_KEEP, b"# [witcher] trimmed: only the most recent bytes are kept")
+
+    def _start_log_watchdog(self):
+        if os.name == "nt":
+            return None
+        stop_evt = threading.Event()
+
+        def _loop():
+            while not stop_evt.wait(LOG_TRIM_INTERVAL_SEC):
+                try:
+                    self._trim_fuzzer_logs()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_loop, name="witcher-log-watchdog", daemon=True).start()
+        return stop_evt
+
+    @staticmethod
+    def _stop_log_watchdog(stop_evt):
+        if stop_evt is not None:
+            stop_evt.set()
+
+    def _compact_fuzzer_logs(self):
+        for path in glob.glob(os.path.join(self.work_dir, "fuzzer-*.err")):
+            try:
+                tmp = path + ".filtered"
+                with open(path, "rb") as rf, open(tmp, "wb") as wf:
+                    for line in rf:
+                        if not self._is_fuzzer_log_noise(line):
+                            wf.write(line)
+                os.replace(tmp, path)
+            except OSError:
+                continue
+        self._trim_log_file(
+            os.path.join(self.work_dir, "fuzzer-master.err"),
+            LOG_ERR_FINAL_KEEP,
+            LOG_ERR_FINAL_KEEP,
+            b"# [witcher] trimmed: only the most recent bytes are kept",
+        )
+        for path in glob.glob(os.path.join(self.work_dir, "fuzzer-*.out")):
+            self._trim_log_file(path, LOG_OUT_FINAL_KEEP, LOG_OUT_FINAL_KEEP, b"# [witcher] trimmed: only the most recent bytes are kept")
+
+
     def initialize_env(self):
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = self.jconfig["ld_library_path"] if "ld_library_path" in self.jconfig else ""
@@ -521,6 +693,11 @@ class Witcher():
                 env["NO_WC_EXTRA"] = "1"
             elif self.testver.startswith("EX") or self.testver == self.SIEVE:
                 env["WC_INSTRUMENTATION"] = "1"
+        php_ini_dir = self._prepare_php_ini_override()
+        if php_ini_dir:
+            # phuzzer copies os.environ into fuzz-*.sh, so export it process-wide as well.
+            os.environ["PHPRC"] = php_ini_dir
+            env["PHPRC"] = php_ini_dir
         return env
 
     @staticmethod
@@ -2556,6 +2733,7 @@ class Witcher():
         # Fresh restore for this target's AFL instance group.
         self._db_restored_for_start = False
         fuzzer.start()
+        self._log_watchdog_stop = self._start_log_watchdog()
         self.symex_handle = start_symex_hybrid(
             work_dir=self.work_dir,
             config_path=self.config_loc,
@@ -2772,6 +2950,9 @@ class Witcher():
             self.symex_handle = None
             reporter.stop()
             fuzzer.stop()
+            self._stop_log_watchdog(getattr(self, "_log_watchdog_stop", None))
+            self._log_watchdog_stop = None
+            self._compact_fuzzer_logs()
             if self.db_backup_manager is not None:
                 self.db_backup_manager.cleanup_backup()
                 self.db_backup_manager = None
@@ -3593,13 +3774,16 @@ class Witcher():
 
                         xss_t0 = time.monotonic()
                         try:
-                            run_xss_flow(
-                                self.work_dir,
-                                output_dir_name="xss_queue",
-                                result_storage_pathname=result_storage_pathname,
-                                appdir=self.appdir,
-                                config_path=self.config_loc,
-                            )
+                            if not self._symex_xss_enabled():
+                                print(f"{WITCH_GO} Skipping XSS reflection: branch_selector.enable_xss is false in symex_config.json")
+                            else:
+                                run_xss_flow(
+                                    self.work_dir,
+                                    output_dir_name="xss_queue",
+                                    result_storage_pathname=result_storage_pathname,
+                                    appdir=self.appdir,
+                                    config_path=self.config_loc,
+                                )
                         finally:
                             if self.global_timeout > 0:
                                 try:

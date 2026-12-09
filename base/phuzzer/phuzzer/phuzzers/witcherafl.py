@@ -86,7 +86,6 @@ class WitcherAFL(AFL):
 
         self.login_json_fn = login_json_fn
 
-        self.used_sessions = set()
         self.session_name = ""
         self.bearer = ""
 
@@ -811,35 +810,6 @@ class WitcherAFL(AFL):
         print(f"COOKIE seen is {sessid}")
         return sessid
 
-    def _save_session_data(self, loginconfig, sessid):
-        session_cookie_locations = ["/tmp", "/var/lib/php/sessions"]
-        if "cookieLocations" in loginconfig:
-            for cl in loginconfig["cookeLocations"]:
-                session_cookie_locations.append(cl)
-
-        actual_sess_fn = ""
-        for f in session_cookie_locations:
-
-            sfile = f"*{sessid}"
-            sesmask = os.path.join(f,sfile)
-            for sfn in glob.glob(sesmask):
-                if os.path.isfile(sfn):
-                    actual_sess_fn = sfn
-                    break
-            if len(actual_sess_fn) > 0:
-                break
-
-        if len(actual_sess_fn) == 0:
-            return True
-
-        saved_sess_fn = f"/tmp/save_{sessid}"
-        if os.path.isfile(actual_sess_fn):
-            shutil.copyfile(actual_sess_fn, saved_sess_fn)
-            os.chmod(saved_sess_fn, stat.S_IRWXO | stat.S_IRWXG | stat.S_IRWXU)
-            self.used_sessions.add(saved_sess_fn)
-            return True
-        return True
-
     def _extract_authdata(self, headers, loginconfig, pre_login_cookie: str = ""):
         authdata = []
         login_auth_cookies = []
@@ -1293,14 +1263,6 @@ class WitcherAFL(AFL):
             },
         )
 
-        saved_session_id = self._get_saved_session()
-        #my_env["LOGIN_COOKIE"]="csrftoken=aaa; password=bbb"
-        if len(saved_session_id) > 0:
-            saved_session_name = loginconfig["loginSessionCookie"]
-            my_env["LOGIN_COOKIE"] = f"{saved_session_name}:{saved_session_id}"
-            self._write_auth_snapshot(my_env, source="saved_session")
-            return
-
         authdata = None
         for _ in range(0, 10):
             if self._should_use_http_login(loginconfig):
@@ -1369,19 +1331,6 @@ class WitcherAFL(AFL):
         while bool(getattr(running_flag, "value", running_flag)):
             self._do_httpreqr_login(loginconfig, ipaddress, relogging=True)
             time.sleep(30)
-
-    def _get_saved_session(self):
-        # if we have an unused session file, we are done for this worker.
-        for saved_sess_fn in glob.iglob("/tmp/save_????????????????????*"):
-            if saved_sess_fn not in self.used_sessions:
-                sess_fn = saved_sess_fn.replace("save", "sess")
-                # print("sess_fn=" + sess_fn)
-                self.used_sessions.add(saved_sess_fn)
-                shutil.copyfile(saved_sess_fn, sess_fn)
-
-                saved_session_id = saved_sess_fn.split("_")[1]
-                return saved_session_id
-        return ""
 
     def stop(self):
         try:
