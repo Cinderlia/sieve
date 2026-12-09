@@ -305,9 +305,16 @@ def build_nodes_index(nodes_path, target):
             return fp
         parts = _path_parts(fp)
         for suf in reversed(_suffixes(parts)):
+            # A partial tail ("source/low.php", "index.php") is not evidence of
+            # identity: DVWA has dozens of same-named files. Only accept a suffix
+            # match when one full path is a suffix of the other (a root prefix
+            # difference), never when only a middle tail coincides.
             cands = suffix_to_targets.get(suf)
-            if cands and len(cands) == 1:
-                return next(iter(cands))
+            if not cands or len(cands) != 1:
+                continue
+            cand = next(iter(cands))
+            if fp.endswith('/' + cand) or cand.endswith('/' + fp):
+                return cand
         return None
 
     nodes_by_file_line = {}
