@@ -41,6 +41,10 @@ COPY config/php.ini /usr/local/lib/php.ini
 COPY config/php.ini /etc/php/8.4/apache2/php.ini
 COPY config/php8.conf config/php8.load /etc/apache2/mods-available/
 
+# PHP does not create session.save_path itself; its value in php.ini is
+# /tmp/php_sessions.
+RUN mkdir -p /tmp/php_sessions && chmod 777 /tmp/php_sessions
+
 RUN ln -s /etc/apache2/mods-available/php8.load /etc/apache2/mods-enabled/ && ln -s /etc/apache2/mods-available/php8.conf /etc/apache2/mods-enabled/
 
 #COPY config/php.ini /etc/php/5.5/cli/php.ini
