@@ -25,12 +25,13 @@ except Exception:
     from shared_mem.shared_payload_store import close_attached_payloads, close_published_payloads
 
 
+from utils.atomic_io import atomic_write_json
+
+
 def _write_start_failure(paths: Dict[str, str], payload: Dict[str, object]) -> str:
     failure_path = os.path.join(os.path.dirname(paths["state_path"]) or ".", "global_ast_master.start_failure.json")
     try:
-        os.makedirs(os.path.dirname(failure_path) or ".", exist_ok=True)
-        with open(failure_path, "w", encoding="utf-8", errors="replace") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        atomic_write_json(failure_path, payload)
     except Exception:
         return ""
     return failure_path

@@ -30,7 +30,7 @@ def parse_trace_prefix(line):
     path_part, line_part = prefix.rsplit(':', 1)
     try:
         ln = int(line_part)
-    except:
+    except Exception:
         return None
     return norm_trace_path(path_part), ln
 
@@ -290,7 +290,7 @@ def read_calls_edges(base):
                     continue
                 try:
                     s = int(parts[0]); e = int(parts[1])
-                except:
+                except Exception:
                     continue
                 t = parts[2].strip()
                 if t != 'CALLS':

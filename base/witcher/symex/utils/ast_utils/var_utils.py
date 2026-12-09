@@ -22,7 +22,7 @@ def build_children_parent(rels_path):
             try:
                 si = int(s)
                 ei = int(e)
-            except:
+            except Exception:
                 continue
             parent_of[ei] = si
             lst = children_of.get(si)

@@ -1028,11 +1028,12 @@ class WitcherAFL(AFL):
         if not authorized:
             print("\033[31mFailed to get authorization\033[0m")
             print(f"headers={headers}")
-            #print(f"body={body}")
             print(f"strout={byteout}")
-            exit(33)
-            #raise Exception("Failed to get authorization")
-            #return []
+            raise RuntimeError(
+                "login_unauthorized: local CGI login did not satisfy the configured "
+                "positive headers/body checks (url=%r, method=%r); see %s"
+                % (loginconfig.get("url", ""), loginconfig.get("method", ""), self._login_debug_path())
+            )
 
         if merged_cookie:
             return [("LOGIN_COOKIE", merged_cookie)]
@@ -1076,7 +1077,9 @@ class WitcherAFL(AFL):
                 print(f"\tURL = {url}")
                 print(f"\tresponse={body}")
                 if not relogging:
-                    exit(33)
+                    raise RuntimeError(
+                        "http_login_unauthorized: %r did not satisfy positive headers/body checks" % (url,)
+                    )
 
     def _do_http_req_login(self, loginconfig, ipaddress=None, relogging=False):
 
@@ -1182,7 +1185,9 @@ class WitcherAFL(AFL):
             print(f"\tresponse={response.getcode()}")
             print(f"\tresponse={response.getheaders()}")
             if not relogging:
-                exit(33)
+                raise RuntimeError(
+                    "http_login_unauthorized: %r did not satisfy positive headers/body checks" % (url,)
+                )
 
 
         return body, headers, code, pre_login_cookie
@@ -1230,6 +1235,7 @@ class WitcherAFL(AFL):
         loginconfig = jdata["direct"]
         preset_login_cookie = self._preset_login_cookie_from_config(loginconfig)
         if preset_login_cookie:
+            print("[Witcher] Warning: using preset direct.cookie without login validation")
             my_env["LOGIN_COOKIE"] = preset_login_cookie
             self._strip_login_cookies_from_seeds(my_env.get("LOGIN_COOKIE", ""))
             self._inject_login_session_cookie_into_seeds(my_env.get("LOGIN_COOKIE", ""), loginconfig)
@@ -1266,40 +1272,52 @@ class WitcherAFL(AFL):
         authdata = None
         for _ in range(0, 10):
             if self._should_use_http_login(loginconfig):
+                try:
+                    _, headers, code, pre_login_cookie = self._do_http_req_login(loginconfig, ipaddress)
+                    authdata = self._extract_authdata(headers, loginconfig, pre_login_cookie=pre_login_cookie)
+                    self._login_debug_write(
+                        "http_login_extracted_auth",
+                        status_code=code,
+                        pre_login_cookie=pre_login_cookie,
+                        authdata=authdata,
+                    )
+                except RuntimeError as ex:
+                    print(f"[Witcher] HTTP login attempt failed: {ex}")
+                    self._login_debug_write("http_login_retry", error=str(ex))
+                    authdata = None
 
-                _, headers, code, pre_login_cookie = self._do_http_req_login(loginconfig, ipaddress)
-
-                authdata = self._extract_authdata(headers, loginconfig, pre_login_cookie=pre_login_cookie)
-                self._login_debug_write(
-                    "http_login_extracted_auth",
-                    status_code=code,
-                    pre_login_cookie=pre_login_cookie,
-                    authdata=authdata,
-                )
-
-                if self.relog:
-                    rp = getattr(self, "relog_process", None)
-                    alive = False
-                    try:
-                        alive = bool(rp is not None and rp.is_alive())
-                    except Exception:
+                if authdata is not None:
+                    if self.relog:
+                        rp = getattr(self, "relog_process", None)
                         alive = False
-                    if not alive:
-                        p = Process(target=self._do_relog, args=(loginconfig, ipaddress, self.running_flag))
-                        p.start()
-                        print("[Witcher] Started relog process")
-                        self.relog_process = p
+                        try:
+                            alive = bool(rp is not None and rp.is_alive())
+                        except Exception:
+                            alive = False
+                        if not alive:
+                            p = Process(target=self._do_relog, args=(loginconfig, ipaddress, self.running_flag))
+                            p.start()
+                            print("[Witcher] Started relog process")
+                            self.relog_process = p
 
-                print(f"[*] Authorized data = {authdata}")
-                WitcherAFL._do_authorized_requests(loginconfig, authdata)
+                    print(f"[*] Authorized data = {authdata}")
+                    WitcherAFL._do_authorized_requests(loginconfig, authdata)
             else:
-                authdata = self._do_local_cgi_req_login(loginconfig)
+                try:
+                    authdata = self._do_local_cgi_req_login(loginconfig)
+                except RuntimeError as ex:
+                    print(f"[Witcher] Local CGI login attempt failed: {ex}")
+                    self._login_debug_write("local_cgi_login_retry", error=str(ex))
+                    authdata = None
             if authdata is not None:
                 break
             time.sleep(5)
 
         if authdata is None:
-            raise ValueError("Login failed to return authenticated cookie/bearer value")
+            raise ValueError(
+                "Login failed to return authenticated cookie/bearer value after 10 attempts; "
+                f"login_debug={self._login_debug_path()}"
+            )
 
         for authname, authvalue in authdata:
 
@@ -1324,8 +1342,8 @@ class WitcherAFL(AFL):
             get_qs = str(my_env.get("MANDATORY_GET", "") or "").strip().lstrip("?")
             if target_script and cookie_val and (not (loginconfig.get("url") or "").startswith("http")):
                 self._cgi_followup_check(loginconfig=loginconfig, cookie_value=cookie_val, script_filename=target_script, get_qs=get_qs)
-        except Exception:
-            pass
+        except Exception as ex:
+            print(f"[Witcher] Warning: cgi followup check failed: {ex!r}")
 
     def _do_relog(self, loginconfig, ipaddress, running_flag):
         while bool(getattr(running_flag, "value", running_flag)):

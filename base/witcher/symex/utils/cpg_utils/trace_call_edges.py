@@ -210,7 +210,7 @@ def read_existing_calls(edges_path):
             try:
                 si = int(s)
                 ei = int(e)
-            except:
+            except Exception:
                 continue
             calls.add((si, ei))
     return calls

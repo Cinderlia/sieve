@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from typing import Any, Dict, List, Optional, Tuple
 
 from common.app_config import load_app_config
+from utils.atomic_io import atomic_write_json
 from db_query.query_executor import (
     db_query_result_to_text,
     execute_database_query,
@@ -951,8 +952,7 @@ def write_symbolic_response(
     if isinstance(extra_payload, dict) and extra_payload:
         payload.update(extra_payload)
     try:
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        atomic_write_json(json_path, payload)
     except Exception:
         fallback_payload = {"raw_response": raw_text}
         if "solutions" in payload:

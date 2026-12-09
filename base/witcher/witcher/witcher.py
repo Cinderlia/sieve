@@ -653,7 +653,56 @@ class Witcher():
             self._trim_log_file(path, LOG_OUT_FINAL_KEEP, LOG_OUT_FINAL_KEEP, b"# [witcher] trimmed: only the most recent bytes are kept")
 
 
+    def _note_optional_failure(self, component, exc):
+        """Record a swallowed optional failure into witcher_error.log (H2)."""
+        try:
+            os.makedirs(self.work_dir, exist_ok=True)
+            with open(os.path.join(self.work_dir, "witcher_error.log"), "a", encoding="utf-8", errors="replace") as fp:
+                fp.write(
+                    "[optional-failure] %s component=%s error=%s: %s\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), component, type(exc).__name__, exc)
+                )
+        except Exception:
+            print(f"[WC] Warning: optional failure in {component}: {exc!r}")
+
+    def _cleanup_stale_saved_sessions(self, ttl_sec=86400.0):
+        """Remove legacy /tmp/save_<hex> snapshots nobody reads anymore (S38)."""
+        try:
+            ttl = float(os.environ.get("WC_SESSION_SAVE_TTL_SEC") or ttl_sec)
+        except (TypeError, ValueError):
+            ttl = float(ttl_sec)
+        now = time.time()
+        removed = 0
+        for path in glob.glob("/tmp/save_*"):
+            if re.match(r"^save_[0-9a-f]{20,}$", os.path.basename(path)) is None:
+                continue
+            try:
+                if now - os.path.getmtime(path) < ttl:
+                    continue
+                os.remove(path)
+                removed += 1
+            except OSError:
+                continue
+        if removed:
+            print(f"[WC] Removed {removed} stale saved session file(s) from /tmp")
+
+    def _print_version_banner(self):
+        """Print the running code version and the image build marker (P1)."""
+        try:
+            import pkg_resources
+            code_version = pkg_resources.get_distribution("witcher").version
+        except Exception:
+            code_version = "unknown"
+        try:
+            with open("/witcher/.image_version", "r", encoding="utf-8", errors="replace") as vf:
+                image_version = vf.read().strip() or "empty"
+        except OSError:
+            image_version = "none (bind mount?)"
+        print(f"[WC] witcher code_version={code_version} image_marker={image_version}")
+
     def initialize_env(self):
+        self._print_version_banner()
+        self._cleanup_stale_saved_sessions()
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = self.jconfig["ld_library_path"] if "ld_library_path" in self.jconfig else ""
         env["AFL_PRELOAD"] = self.jconfig["afl_preload"] if "afl_preload" in self.jconfig else ""
@@ -2906,8 +2955,8 @@ class Witcher():
             if self.db_backup_manager is not None:
                 try:
                     self.db_backup_manager.cleanup_on_interrupt()
-                except Exception:
-                    pass
+                except Exception as ex:
+                    self._note_optional_failure("db_backup_cleanup_on_interrupt", ex)
 
         except Exception as e:
             import traceback

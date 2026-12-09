@@ -12,6 +12,8 @@ except Exception:
     from compat_dataclasses import dataclass
 from typing import Optional
 
+from utils.atomic_io import atomic_write_json
+
 
 _STATUS_RE = re.compile(r'\bstatus=(\d{3})\b', flags=re.IGNORECASE)
 
@@ -277,8 +279,7 @@ def write_llm_failure_artifact(
     if isinstance(extra, dict) and extra:
         payload['context'] = _safe_json_value(extra)
     out_path = os.path.join(failure_dir, f'{failure_name}.json')
-    with open(out_path, 'w', encoding='utf-8') as wf:
-        json.dump(payload, wf, ensure_ascii=False, indent=2)
+    atomic_write_json(out_path, payload)
     return out_path
 
 

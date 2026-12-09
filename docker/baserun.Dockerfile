@@ -108,7 +108,9 @@ COPY --chown=sv:sv witcher /witcher/
 COPY --chown=sv:sv xss_reflection /xss_reflection/
 
 RUN . $NVM_DIR/nvm.sh && cd /helpers/request_crawler && npm install
+ARG WITCHER_VERSION=unspecified
 RUN su sv -c "source /home/sv/.virtualenvs/sieve/bin/activate &&  pip install archr ipdb ply &&  cd /helpers/phuzzer && pip install -e . &&  cd /witcher && pip install -e ."
+RUN printf '%s\n' "$WITCHER_VERSION" > /witcher/.image_version && chown sv:sv /witcher/.image_version
 
 RUN sed -i 's/from typing import Optional, Union, Literal/from typing import Optional, Union/g' /home/sv/.virtualenvs/sieve/lib/python3.6/site-packages/nclib/netcat.py && \
     sed -i "s/Literal\['default'\]/str/g" /home/sv/.virtualenvs/sieve/lib/python3.6/site-packages/nclib/netcat.py

@@ -22,10 +22,13 @@ class WitcherTest(unittest.TestCase):
         for pname, p in WitcherTest.procs.items():
             try:
                 if p is not None:
-                    if p.poll == None: # p.subprocess is alive
+                    if p.poll() is None:  # p.subprocess is alive
                         p.send_signal(signal.SIGINT)
-                        p.wait()
-                        p.terminate()
+                        try:
+                            p.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                            p.wait(timeout=10)
                 tbd.append(pname)
             except Exception:
                 pass
@@ -46,7 +49,10 @@ class WitcherTest(unittest.TestCase):
             pass
 
         p.send_signal(signal.SIGINT)
-        p.wait()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
 
     def test_fuzz_startup(self):
         tname = "test_fuzz_startup"

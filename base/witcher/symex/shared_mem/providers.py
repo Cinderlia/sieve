@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from typing import Optional
 
 from common.logger import Logger
+from utils.atomic_io import atomic_write_json
 from utils.extractors.if_extract import load_ast_edges, load_nodes
 from utils.trace_utils.trace_edges import load_trace_index_records
 
@@ -445,10 +446,7 @@ def _request_master_restart(runtime_root: str, filename: str, payload: dict, sha
         return
     path = os.path.join(os.path.abspath(runtime_root), "meta", filename)
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            import json
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        atomic_write_json(path, payload)
         shared_logger.warning(
             "master_restart_requested",
             request_path=path,

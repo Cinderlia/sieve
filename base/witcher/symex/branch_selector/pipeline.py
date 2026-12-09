@@ -27,6 +27,8 @@ except Exception:
 
 from common.logger import Logger
 from common.app_config import append_app_name_to_prompt, get_app_name, load_app_config, load_symex_app_config
+from common.optional_failures import note_optional_failure
+from utils.atomic_io import atomic_write_json
 
 from llm_utils import get_default_client
 from llm_utils.taint.taint_llm_calls import LLMCallFailure, chat_text_with_retries, write_llm_failure_artifact
@@ -94,9 +96,7 @@ def _mark_self_token_released() -> None:
     if not marker:
         return
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(marker)) or ".", exist_ok=True)
-        with open(marker, "w", encoding="utf-8") as f:
-            json.dump({"pid": int(os.getpid()), "released_at": int(time.time())}, f, ensure_ascii=False, indent=2)
+        atomic_write_json(marker, {"pid": int(os.getpid()), "released_at": int(time.time())})
     except Exception:
         return
 
@@ -118,13 +118,10 @@ def _update_pipeline_trace_master_fallback_state(*, seq: int, reason: str) -> No
         "reason": str(reason or ""),
         "updated_at": int(time.time()),
     }
-    tmp = state_path + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cur, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, state_path)
-    except Exception:
-        pass
+        atomic_write_json(state_path, cur)
+    except Exception as ex:
+        note_optional_failure("pipeline_trace_master_fallback_state", ex)
 
 
 def _release_self_token() -> None:
@@ -326,19 +323,15 @@ def _pipeline_trace_master_unhealthy() -> bool:
 def _request_pipeline_trace_master_restart(reason: str, logger: Optional[Logger] = None) -> None:
     path = _pipeline_restart_request_path()
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "kind": "pipeline_trace_master",
-                    "reason": str(reason or ""),
-                    "requested_at": int(time.time()),
-                    "requester_pid": int(os.getpid()),
-                },
-                f,
-                ensure_ascii=False,
-                indent=2,
-            )
+        atomic_write_json(
+            path,
+            {
+                "kind": "pipeline_trace_master",
+                "reason": str(reason or ""),
+                "requested_at": int(time.time()),
+                "requester_pid": int(os.getpid()),
+            },
+        )
         if logger is not None:
             logger.warning("pipeline_trace_master_restart_requested", reason=str(reason or ""), request_path=path)
     except Exception:
@@ -1647,8 +1640,10 @@ def _write_branch_random_log(
         "random_selected_seq_count": int(len(randomized_seqs or [])),
         "random_selected_seqs": [int(x) for x in (randomized_seqs or [])],
     }
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    try:
+        atomic_write_json(log_path, payload)
+    except Exception as ex:
+        note_optional_failure("branch_random_log", ex, extra={"path": log_path})
     if logger is not None:
         logger.info(
             "branch_random_log_written",
@@ -3098,11 +3093,10 @@ async def run_pipeline(
             except Exception:
                 pass
             try:
-                with open(emit_path, "w", encoding="utf-8") as f:
-                    json.dump({"items": emit_items or []}, f, ensure_ascii=False, indent=2)
+                atomic_write_json(emit_path, {"items": emit_items or []})
                 logger.info("emit_seqs_done", path=emit_path, count=len(emit_items or []))
-            except Exception:
-                logger.warning("emit_seqs_failed", path=emit_path)
+            except Exception as ex:
+                logger.warning("emit_seqs_failed", path=emit_path, error=str(ex))
         else:
             await _await_task_set(pending_analyze_tasks, logger=logger, task_kind="analyze")
         watchdog_stop["stop"] = True

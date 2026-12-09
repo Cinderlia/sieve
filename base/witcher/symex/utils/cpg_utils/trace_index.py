@@ -19,6 +19,8 @@ import json
 import threading
 from typing import Dict, List, Optional
 
+from utils.atomic_io import atomic_write_json
+
 
 def norm_trace_path(p):
     """Normalize a trace log path for consistent indexing."""
@@ -119,7 +121,7 @@ def read_trace_groups(trace_path, limit=None, seq_start=0):
             path_part, line_part = prefix.rsplit(':', 1)
             try:
                 ln = int(line_part)
-            except:
+            except Exception:
                 continue
             np = norm_trace_path(path_part)
             key = (np.lower(), ln)
@@ -162,7 +164,7 @@ def read_trace_groups_with_seqs(trace_path, limit=None, seq_start=0):
             path_part, line_part = prefix.rsplit(':', 1)
             try:
                 ln = int(line_part)
-            except:
+            except Exception:
                 continue
             np = norm_trace_path(path_part)
             key = (np.lower(), ln)
@@ -258,10 +260,7 @@ def save_trace_index_records(index_path, records, meta=None):
     out = {'records': records}
     if isinstance(meta, dict):
         out['meta'] = meta
-    tmp_path = index_path + '.tmp'
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        json.dump(out, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, index_path)
+    atomic_write_json(index_path, out)
     _set_cached_trace_index_records(index_path, records)
 
 
@@ -330,7 +329,7 @@ def build_nodes_index(nodes_path, target):
                 continue
             try:
                 nid_i = int(nid)
-            except:
+            except Exception:
                 continue
             typ = row.get('type') or ''
             flags = row.get('flags:string_array') or ''
@@ -345,7 +344,7 @@ def build_nodes_index(nodes_path, target):
             funcid = row.get('funcid:int') or ''
             try:
                 funcid_i = int(funcid)
-            except:
+            except Exception:
                 funcid_i = None
             if funcid_i is not None:
                 parent_of[nid_i] = funcid_i
@@ -388,14 +387,14 @@ def build_nodes_index(nodes_path, target):
                 continue
             try:
                 nid_i = int(nid)
-            except:
+            except Exception:
                 continue
             typ = row.get('type') or ''
             lab = row.get('labels:label') or ''
             lineno = row.get('lineno:int') or ''
             try:
                 lineno_i = int(lineno)
-            except:
+            except Exception:
                 lineno_i = None
             if lineno_i is None:
                 continue
@@ -404,7 +403,7 @@ def build_nodes_index(nodes_path, target):
                 funcid = row.get('funcid:int') or ''
                 try:
                     funcid_i = int(funcid)
-                except:
+                except Exception:
                     funcid_i = None
                 if funcid_i is not None:
                     top_i = resolve_top_id(funcid_i)
@@ -434,14 +433,14 @@ def load_nodes_meta(nodes_path):
             s = row.get('id:int') or ''
             try:
                 nid = int(s)
-            except:
+            except Exception:
                 continue
             t = row.get('type') or ''
             lab = row.get('labels:label') or ''
             ln = row.get('lineno:int') or ''
             try:
                 ln_i = int(ln)
-            except:
+            except Exception:
                 ln_i = None
             code = row.get('code') or ''
             name = row.get('name') or ''
@@ -463,7 +462,7 @@ def load_ast_edges(rels_path):
             try:
                 si = int(s)
                 ei = int(e)
-            except:
+            except Exception:
                 continue
             lst = children_of.get(si)
             if lst is None:

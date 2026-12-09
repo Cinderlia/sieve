@@ -34,7 +34,7 @@ def load_nodes_meta(nodes_path: str):
             s = row.get('id:int') or ''
             try:
                 nid = int(s)
-            except:
+            except Exception:
                 continue
             meta[nid] = {
                 'type': row.get('type') or '',
@@ -46,7 +46,7 @@ def load_nodes_meta(nodes_path: str):
             fs = row.get('funcid:int') or ''
             try:
                 fi = int(fs)
-            except:
+            except Exception:
                 fi = None
             meta[nid]['funcid'] = fi
     return meta
@@ -87,7 +87,7 @@ def read_if_extract(path, nodes_meta, if_extract_path: str):
                         sid, sname = seg.split(':', 1)
                         try:
                             aid = int(sid)
-                        except:
+                        except Exception:
                             continue
                         at = (nodes_meta.get(aid) or {}).get('type') or ''
                 if at:
@@ -157,7 +157,7 @@ def read_reaches_edges(cpg_edges_path: str):
                 continue
             try:
                 s = int(parts[0]); e = int(parts[1])
-            except:
+            except Exception:
                 continue
             lst = m.get(e)
             if lst is None:
@@ -256,7 +256,7 @@ def read_calls_edges(cfg):
                     continue
                 try:
                     s = int(parts[0]); e = int(parts[1])
-                except:
+                except Exception:
                     continue
                 add_edge(s, e)
     if not calls:
@@ -278,7 +278,7 @@ def read_calls_edges(cfg):
                         continue
                     try:
                         s = int(parts[0]); e = int(parts[1])
-                    except:
+                    except Exception:
                         continue
                     add_edge(s, e)
     return calls
@@ -292,7 +292,7 @@ def parse_ids_types(rec):
     if nid_s:
         try:
             ids = [int(x) for x in nid_s.split(',') if x.strip()]
-        except:
+        except Exception:
             ids = []
     if nty_s:
         types = [x.strip() for x in nty_s.split(',') if x.strip()]
@@ -307,7 +307,7 @@ def find_method_for_call(call_id, records, calls_edges):
         if 'AST_METHOD_CALL' in types and 'AST_METHOD' in types and call_id in ids:
             try:
                 ci = ids.index(call_id)
-            except:
+            except Exception:
                 ci = None
             # choose a method id present in row
             for i, t in enumerate(types):

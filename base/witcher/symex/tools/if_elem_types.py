@@ -21,7 +21,7 @@ def load_nodes(nodes_path):
                 continue
             try:
                 nid = int(s)
-            except:
+            except Exception:
                 continue
             nodes[nid] = {
                 'type': row.get('type') or '',
@@ -43,7 +43,7 @@ def load_ast_edges(rels_path):
             try:
                 si = int(row.get('start') or '')
                 ei = int(row.get('end') or '')
-            except:
+            except Exception:
                 continue
             lst = children_of.get(si)
             if lst is None:

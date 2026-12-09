@@ -594,7 +594,7 @@ def _parse_loc(loc: str):
     p, ln_s = loc.rsplit(':', 1)
     try:
         ln = int(ln_s)
-    except:
+    except Exception:
         return None
     p = _strip_app_prefix(p).replace('\\', '/')
     return p, ln
@@ -627,7 +627,7 @@ def _load_trace_index_min_seqs(trace_index_path: str):
             continue
         try:
             seq_min = min(int(x) for x in seqs)
-        except:
+        except Exception:
             continue
         try:
             k = (norm_trace_path(str(p)), int(ln))

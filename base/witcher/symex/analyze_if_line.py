@@ -25,6 +25,7 @@ import traceback
 from typing import Any, Dict, List, Optional, Set, Tuple
 from common.app_config import load_app_config, load_symbolic_seed_kind_flags, load_symex_app_config
 from common.logger import Logger
+from common.optional_failures import note_optional_failure
 from utils.extractors.if_extract import (
     norm_trace_path,
     collect_descendants,
@@ -118,7 +119,8 @@ def _write_slice_debug_status(run_dir: str, **fields) -> str:
             obj = json.load(f)
         if isinstance(obj, dict):
             prev = obj
-    except Exception:
+    except Exception as ex:
+        note_optional_failure("slice_debug_prev_read", ex, extra={"path": path})
         prev = {}
     payload = dict(prev)
     payload.update({
@@ -2502,7 +2504,7 @@ def read_trace_line(n, trace_path: Optional[str] = None):
                 path_part, line_part = prefix.rsplit(':', 1)
                 try:
                     ln = int(line_part)
-                except:
+                except Exception:
                     return None
                 return f"{path_part}:{ln}"
     return None
@@ -3752,7 +3754,7 @@ def parse_loc(loc):
     p, ln_s = loc.rsplit(':', 1)
     try:
         ln = int(ln_s)
-    except:
+    except Exception:
         return None
     return norm_trace_path(p), ln
 
@@ -3774,7 +3776,7 @@ def build_seq_index(trace_index_records):
         for x in seqs:
             try:
                 buf.append(int(x))
-            except:
+            except Exception:
                 continue
     for k, buf in list(m.items()):
         if not buf:
@@ -3841,7 +3843,7 @@ def sort_dedup_result_set_by_seq(result_set):
         s = it.get('seq')
         try:
             s2 = int(s)
-        except:
+        except Exception:
             s2 = 10**18
         return (s2, str(it.get('path') or ''), int(it.get('line') or 0))
     items.sort(key=key)
@@ -3859,7 +3861,7 @@ def sort_dedup_result_set_by_seq(result_set):
             continue
         try:
             si = int(s)
-        except:
+        except Exception:
             loc = it.get('loc') or f"{it.get('path') or ''}:{it.get('line') or ''}"
             if loc in seen_loc:
                 continue
@@ -4728,7 +4730,7 @@ def main():
     cfg_flags = _parse_analyze_flags_from_config(cfg.raw if hasattr(cfg, 'raw') else {})
     try:
         n = int(s)
-    except:
+    except Exception:
         return
     llm_test_mode = not bool(opts.get('llm_mode'))
     run_analyze_job(
