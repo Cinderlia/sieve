@@ -910,6 +910,57 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
         'call_loc_start_rec_index': scope_range.get('start_rec_index'),
         'call_loc_stop_rec_index': scope_range.get('stop_rec_index'),
     }
+    try:
+        from ..expr.ast_var import record_scope_debug
+        callee = scope_range.get('callee_frame') if isinstance(scope_range, dict) else None
+        row_paths = []
+        for r in rows or []:
+            p = (r.get('path') or '').strip()
+            if p and p not in row_paths:
+                row_paths.append(p)
+        def_loc = None
+        try:
+            pr = resolve_node_file_line(def_id_i, ctx)
+            if pr:
+                def_loc = '%s:%s' % (pr[0], pr[1])
+        except Exception:
+            def_loc = None
+        entry = {
+            'kind': 'call_scope',
+            'mode': 'frame' if scope_range.get('stop_by') == 'frame_call' else 'legacy_fallback',
+            'call_id': call_id_i,
+            'call_seq': call_seq_i,
+            'def_id': def_id_i,
+            'def_seq': int(def_seq),
+            'def_loc': def_loc,
+            'stop_by': scope_range.get('stop_by'),
+            'scope_start_seq': int(scope_range.get('start_seq')),
+            'scope_end_seq': int(scope_range.get('end_seq')),
+            'stop_seq': scope_range.get('stop_seq'),
+            'n_rows': len(rows or []),
+            'row_paths': row_paths[:8],
+            'callee': ({
+                'id': callee.get('id'),
+                'kind': callee.get('kind'),
+                'site': ('%s:%s' % (callee.get('site_path'), callee.get('site_line'))
+                         if callee.get('site_path') else None),
+                'entry': ('%s:%s' % (callee.get('entry_path'), callee.get('entry_line'))
+                          if callee.get('entry_path') else None),
+                'func': callee.get('func'),
+                'begin': callee.get('begin_seq'),
+                'end': callee.get('end_seq'),
+            } if isinstance(callee, dict) else None),
+        }
+        if isinstance(callee, dict):
+            try:
+                from ..expr.ast_var import _ctx_trace_frames, _include_descendants_of
+                frs = _ctx_trace_frames(ctx)
+                entry['include_descendants'] = _include_descendants_of(frs, callee.get('id'))
+            except Exception:
+                entry['include_descendants'] = []
+        record_scope_debug(ctx, entry)
+    except Exception:
+        pass
     return out
 
 def process_call_like(taint, ctx, *, debug_key: str = 'ast_method_call'):

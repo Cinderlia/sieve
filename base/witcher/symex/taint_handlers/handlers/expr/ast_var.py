@@ -90,6 +90,134 @@ def _frame_obj(frames, frame_id):
         return {}
 
 
+def _include_descendants_of(frames, frame_id):
+    """Include frames nested (directly or indirectly) inside ``frame_id``."""
+    out = []
+    if not frames or frame_id is None:
+        return out
+    for fr in frames.get('frames') or []:
+        if (fr.get('kind') or '') != 'include':
+            continue
+        cur = fr.get('parent')
+        guard = 0
+        while cur is not None and guard < 64:
+            try:
+                if int(cur) == int(frame_id):
+                    out.append({
+                        'site': '%s:%s' % (fr.get('site_path'), fr.get('site_line')) if fr.get('site_path') else None,
+                        'include': fr.get('include_path'),
+                        'begin': fr.get('begin_seq'),
+                        'end': fr.get('end_seq'),
+                    })
+                    break
+            except Exception:
+                break
+            nxt = _frame_obj(frames, cur)
+            cur = nxt.get('parent')
+            guard += 1
+    return out
+
+
+def _scope_debug_summary(*, start_idx, funcid, scope_recs, locs, stop_info, ctx, kind='ast_var_scope'):
+    """Compact description of one scope partition for `slice_debug.json`."""
+    out = {
+        'kind': kind,
+        'funcid': funcid,
+        'n_recs': len(scope_recs or []),
+        'n_locs': len(locs or []),
+        'stop_by': (stop_info or {}).get('stop_by'),
+        'stop_index': (stop_info or {}).get('stop_index'),
+        'stop_loc': (stop_info or {}).get('stop_loc'),
+    }
+    nodes = ctx.get('nodes') or {}
+    recs = ctx.get('trace_index_records') or []
+    seq0 = None
+    try:
+        seqs0 = (recs[int(start_idx)] or {}).get('seqs') or []
+        if seqs0:
+            seq0 = int(min(int(x) for x in seqs0))
+    except Exception:
+        seq0 = None
+    out['start_seq'] = seq0
+    frames = _ctx_trace_frames(ctx)
+    if frames and seq0 is not None:
+        fid = _innermost_frame_id(frames, seq0)
+        if fid is not None:
+            try:
+                from branch_selector.trace.trace_frames import frame_span
+                span = frame_span(frames, fid)
+            except Exception:
+                span = None
+            fr = _frame_obj(frames, fid)
+            out['frame'] = {
+                'id': fid,
+                'kind': fr.get('kind'),
+                'depth': fr.get('depth'),
+                'begin': int(span[0]) if span else None,
+                'end': int(span[1]) if span else None,
+                'site': '%s:%s' % (fr.get('site_path'), fr.get('site_line')) if fr.get('site_path') else None,
+                'include': fr.get('include_path'),
+            }
+            chain = []
+            cur = fr.get('parent')
+            guard = 0
+            while cur is not None and guard < 64:
+                a = _frame_obj(frames, cur)
+                if a.get('kind') == 'include':
+                    a_span = None
+                    try:
+                        from branch_selector.trace.trace_frames import frame_span as _fs
+                        a_span = _fs(frames, cur)
+                    except Exception:
+                        a_span = None
+                    chain.append({
+                        'site': '%s:%s' % (a.get('site_path'), a.get('site_line')) if a.get('site_path') else None,
+                        'include': a.get('include_path'),
+                        'begin': int(a_span[0]) if a_span else None,
+                        'end': int(a_span[1]) if a_span else None,
+                    })
+                cur = a.get('parent')
+                guard += 1
+            out['include_chain'] = chain
+            out['include_descendants'] = _include_descendants_of(frames, fid)
+    out.setdefault('include_chain', [])
+    out.setdefault('include_descendants', [])
+    funcids = set()
+    paths = []
+    for rec in scope_recs or []:
+        for nid in (rec.get('node_ids') or [])[:1]:
+            try:
+                f = (nodes.get(int(nid)) or {}).get('funcid')
+            except Exception:
+                f = None
+            if f is not None:
+                try:
+                    funcids.add(int(f))
+                except Exception:
+                    pass
+        p = (rec.get('path') or '').strip()
+        if p and p not in paths:
+            paths.append(p)
+    out['funcids'] = sorted(funcids)
+    out['funcid_changed'] = len(funcids) > 1
+    out['paths'] = paths[:8]
+    return out
+
+
+def record_scope_debug(ctx, entry):
+    """Append one scope-debug entry; also mirrored to the debug logger when enabled."""
+    if not isinstance(ctx, dict) or not isinstance(entry, dict):
+        return
+    ctx.setdefault('_scope_debug', []).append(entry)
+    if ctx.get('llm_scope_debug'):
+        lg = ctx.get('logger')
+        if lg is not None:
+            try:
+                lg.debug('scope_partition', **entry)
+            except Exception:
+                pass
+
+
 def _innermost_frame_id(frames, seq):
     top = frames.get('top_by_seq') or []
     try:
@@ -659,15 +787,19 @@ def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict):
         if decl_loc and decl_loc not in extra_prompt:
             extra_prompt.append(decl_loc)
         ctx['_llm_extra_prompt_locs'] = extra_prompt
-        ctx.setdefault('_scope_debug', []).append({
-            'kind': 'ast_var_scope',
-            'funcid': int(funcid),
+        entry = _scope_debug_summary(
+            start_idx=start_idx, funcid=funcid, scope_recs=scope_recs, locs=locs,
+            stop_info=stop_info, ctx=ctx, kind='ast_var_scope',
+        )
+        entry.update({
             'decl_loc': decl_loc,
             'locs': list(locs),
             'extra_prompt_locs_before': existing_extra,
             'extra_prompt_locs_after': extra_prompt,
             'stop_info': dict(stop_info or {}),
+            'mode': 'frame' if (stop_info or {}).get('stop_by') in ('frame_call', 'frame_body') else 'legacy',
         })
+        record_scope_debug(ctx, entry)
     return scope_recs, locs, stop_info
 
 def process(taint, ctx):

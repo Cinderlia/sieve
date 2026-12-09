@@ -535,7 +535,17 @@ def _collect_initial_scope_from_start(
         start_idx=int(start_idx), funcid=funcid_i, ctx=ctx
     )
     locs = ast_var.compress_consecutive(list(locs or []))
-    return scope_recs, locs, dict(stop_info or {})
+    stop_info_d = dict(stop_info or {})
+    try:
+        entry = ast_var._scope_debug_summary(
+            start_idx=int(start_idx), funcid=funcid_i, scope_recs=scope_recs, locs=locs,
+            stop_info=stop_info_d, ctx=ctx, kind='ast_prop_scope',
+        )
+        entry['mode'] = 'frame' if stop_info_d.get('stop_by') in ('frame_call', 'frame_body') else 'legacy'
+        ast_var.record_scope_debug(ctx, entry)
+    except Exception:
+        pass
+    return scope_recs, locs, stop_info_d
 
 
 def expand_receiver_method_scopes(
