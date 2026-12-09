@@ -118,6 +118,33 @@ def parse_trace_frames(trace_path, max_seq=None):
     for fr in frames:
         if fr.get('end_seq') is None:
             fr['end_seq'] = seq
+
+    # Virtual root frame: the main script never gets a BEGIN/END bracket, so
+    # statements executed directly at request level would otherwise have no
+    # frame at all.  It spans the whole trace and adopts every frame that began
+    # outside any bracket.
+    root_id = len(frames)
+    for fr in frames:
+        if fr.get('parent') in (-1, None):
+            fr['parent'] = root_id
+            fr['depth'] = int(fr.get('depth') or 0) + 1
+    frames.append({
+        'id': root_id,
+        'kind': 'toplevel',
+        'site_path': None,
+        'site_line': None,
+        'begin_seq': 1,
+        'end_seq': seq,
+        'parent': -1,
+        'depth': 0,
+        'include_path': None,
+        'include_line': None,
+        'frames_below': None,
+        'is_root': True,
+    })
+    for i in range(len(top_by_seq)):
+        if top_by_seq[i] < 0:
+            top_by_seq[i] = root_id
     return {
         'frames': frames,
         'top_by_seq': top_by_seq,

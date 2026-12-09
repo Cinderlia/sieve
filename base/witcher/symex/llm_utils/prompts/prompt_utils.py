@@ -1124,6 +1124,30 @@ def should_skip_llm_scope(scope_seqs, ctx, *, dedupe_key: Optional[str] = None) 
     return False
 
 
+_SOURCE_LINE_CACHE = {}
+
+
+def _read_source_line_cached(fs_path, ln):
+    """Return the 1-based source line at ``fs_path`` or None when it cannot be read."""
+    lines = _SOURCE_LINE_CACHE.get(fs_path)
+    if lines is None:
+        try:
+            with open(fs_path, 'r', encoding='utf-8', errors='replace') as f:
+                lines = f.read().splitlines()
+        except Exception:
+            lines = []
+        if len(_SOURCE_LINE_CACHE) > 64:
+            _SOURCE_LINE_CACHE.clear()
+        _SOURCE_LINE_CACHE[fs_path] = lines
+    try:
+        i = int(ln)
+    except Exception:
+        return None
+    if lines and 1 <= i <= len(lines):
+        return lines[i - 1].rstrip('\r')
+    return None
+
+
 def map_result_set_to_source_lines(scope_root: str, result_set, trace_index_path: str = os.path.join("tmp", "trace_index.json"), windows_root: str = r'D:\files\witcher\app'):
     """Map a result-set of locators to `{seq,path,line,code}` entries with source lines."""
     min_seqs = _load_trace_index_min_seqs(trace_index_path)
@@ -1174,28 +1198,22 @@ def map_result_set_to_source_lines(scope_root: str, result_set, trace_index_path
                     seq = int(seq_i)
             p_case = path_case_map.get(k) or path_case_map.get(k2) or file_case_map.get(str(p_norm).lower()) or p
             fs_path = resolve_source_path(scope_root, p_case, windows_root=windows_root)
-            code = ''
-            try:
-                with open(fs_path, 'r', encoding='utf-8', errors='replace') as f:
-                    for i, line in enumerate(f, start=1):
-                        if i == int(ln_i):
-                            code = line.rstrip('\n')
-                            break
-            except Exception:
-                code = ''
+            code = _read_source_line_cached(fs_path, ln_i)
+            if code is None:
                 alt = file_case_map.get(str(p_norm).lower())
                 if alt and alt != p_case:
                     try:
                         fs_path2 = resolve_source_path(scope_root, alt, windows_root=windows_root)
-                        with open(fs_path2, 'r', encoding='utf-8', errors='replace') as f:
-                            for i, line in enumerate(f, start=1):
-                                if i == int(ln_i):
-                                    code = line.rstrip('\n')
-                                    break
-                        if code:
+                        code2 = _read_source_line_cached(fs_path2, ln_i)
+                        if code2 is not None:
+                            code = code2
                             p_case = alt
                     except Exception:
-                        code = ''
+                        pass
+            if code is None or not code.strip():
+                # A loc beyond EOF or with no source text carries no context for
+                # the model; skip it instead of emitting `<SOURCE_NOT_FOUND>`.
+                continue
             out.append({'seq': seq, 'path': p_case, 'line': int(ln_i), 'code': code})
             continue
         if isinstance(it, str):
@@ -1225,28 +1243,20 @@ def map_result_set_to_source_lines(scope_root: str, result_set, trace_index_path
                     seq = int(seq_i)
             p_case = path_case_map.get(k) or path_case_map.get(k2) or file_case_map.get(str(p_norm).lower()) or p
             fs_path = resolve_source_path(scope_root, p_case, windows_root=windows_root)
-            code = ''
-            try:
-                with open(fs_path, 'r', encoding='utf-8', errors='replace') as f:
-                    for i, line in enumerate(f, start=1):
-                        if i == int(ln_i):
-                            code = line.rstrip('\n')
-                            break
-            except Exception:
-                code = ''
+            code = _read_source_line_cached(fs_path, ln_i)
+            if code is None:
                 alt = file_case_map.get(str(p_norm).lower())
                 if alt and alt != p_case:
                     try:
                         fs_path2 = resolve_source_path(scope_root, alt, windows_root=windows_root)
-                        with open(fs_path2, 'r', encoding='utf-8', errors='replace') as f:
-                            for i, line in enumerate(f, start=1):
-                                if i == int(ln_i):
-                                    code = line.rstrip('\n')
-                                    break
-                        if code:
+                        code2 = _read_source_line_cached(fs_path2, ln_i)
+                        if code2 is not None:
+                            code = code2
                             p_case = alt
                     except Exception:
-                        code = ''
+                        pass
+            if code is None or not code.strip():
+                continue
             out.append({'seq': seq, 'path': p_case, 'line': int(ln_i), 'code': code})
     return out
 

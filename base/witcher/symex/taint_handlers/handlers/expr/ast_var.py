@@ -90,6 +90,85 @@ def _frame_obj(frames, frame_id):
         return {}
 
 
+def _norm_loc_path(p):
+    """Normalize a trace/CPG path for loc comparison (lowercase, no leading /app)."""
+    s = (p or '').strip().replace('\\', '/').lower()
+    if not s:
+        return ''
+    s = s.lstrip('/')
+    if s.startswith('app/'):
+        s = s[4:]
+    return s
+
+
+def _record_for_loc(recs, ctx, path, line):
+    """Trace-index record located at ``path:line`` (cached per record list)."""
+    if not isinstance(ctx, dict) or not path or line is None:
+        return None
+    try:
+        key = (_norm_loc_path(path), int(line))
+    except Exception:
+        return None
+    cache = ctx.get('_trace_loc_record_cache')
+    if not (isinstance(cache, dict) and cache.get('recs_id') == id(recs)):
+        m = {}
+        for rec in recs or []:
+            p = _norm_loc_path(rec.get('path'))
+            ln = rec.get('line')
+            if not p or ln is None:
+                continue
+            try:
+                m.setdefault((p, int(ln)), rec)
+            except Exception:
+                continue
+        cache = {'recs_id': id(recs), 'map': m}
+        ctx['_trace_loc_record_cache'] = cache
+    return (cache.get('map') or {}).get(key)
+
+
+_AST_INCLUDE_TYPES = ('AST_INCLUDE_OR_EVAL',)
+_AST_CALL_TYPES = ('AST_CALL', 'AST_METHOD_CALL', 'AST_STATIC_CALL', 'AST_NEW')
+
+
+def _frame_kind_map(frames, ctx):
+    """frame id -> effective kind ('call'/'include'/'toplevel'), cached per tree."""
+    cache = ctx.get('_frame_kind_cache') if isinstance(ctx, dict) else None
+    if isinstance(cache, dict) and cache.get('frames_id') == id(frames):
+        return cache.get('kinds') or {}
+    kinds = {}
+    for fr in frames.get('frames') or []:
+        try:
+            kinds[int(fr.get('id'))] = _frame_effective_kind(frames, fr, ctx)
+        except Exception:
+            continue
+    if isinstance(ctx, dict):
+        ctx['_frame_kind_cache'] = {'frames_id': id(frames), 'kinds': kinds}
+    return kinds
+
+
+def _frame_effective_kind(frames, fr, ctx):
+    """Classify a frame as `call` or `include` from the AST at its call site.
+
+    The opcode trace decides *where* a frame begins/ends; the AST at that
+    location is the authority on whether the construct is a function call or a
+    file inclusion (more reliable than the opcode heuristic alone).
+    """
+    rec = _record_for_loc(ctx.get('trace_index_records') or [], ctx,
+                          fr.get('site_path'), fr.get('site_line'))
+    types = set()
+    nodes = ctx.get('nodes') or {}
+    for nid in (rec or {}).get('node_ids') or []:
+        try:
+            types.add(((nodes.get(int(nid)) or {}).get('type') or '').strip())
+        except Exception:
+            continue
+    if any(t in types for t in _AST_INCLUDE_TYPES):
+        return 'include'
+    if any(t in types for t in _AST_CALL_TYPES):
+        return 'call'
+    return (fr.get('kind') or '').strip() or 'call'
+
+
 def _include_descendants_of(frames, frame_id):
     """Include frames nested (directly or indirectly) inside ``frame_id``."""
     out = []
@@ -152,6 +231,8 @@ def _scope_debug_summary(*, start_idx, funcid, scope_recs, locs, stop_info, ctx,
             out['frame'] = {
                 'id': fid,
                 'kind': fr.get('kind'),
+                'kind_ast': _frame_effective_kind(frames, fr, ctx),
+                'is_root': bool(fr.get('is_root')),
                 'depth': fr.get('depth'),
                 'begin': int(span[0]) if span else None,
                 'end': int(span[1]) if span else None,
@@ -255,6 +336,7 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
     if frame_id is None:
         return None
     frame = _frame_obj(frames, frame_id)
+    frame_kind = _frame_effective_kind(frames, frame, ctx)
     span = frame_span(frames, frame_id)
     if not span:
         return None
@@ -296,7 +378,9 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
         return False
 
     scope_recs = []
-    if frame.get('kind') == 'call':
+    frame_kinds = _frame_kind_map(frames, ctx)
+    is_root_frame = bool(frame.get('is_root'))
+    if frame_kind == 'call':
         # A callee body is the dynamic frame's whole interior (both sides of the
         # taint); it sits after the call site in the trace.
         for i in range(len(recs)):
@@ -313,8 +397,13 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
                 continue
             if ms < begin_seq:
                 break
-            if _frame_within(frames_of[i], frame_id):
-                scope_recs.append(recs[i])
+            if not _frame_within(frames_of[i], frame_id):
+                continue
+            if is_root_frame and frame_kinds.get(frames_of[i]) == 'call':
+                # The main script's scope is the request-level statement flow;
+                # callee bodies only join when the taint itself sits inside them.
+                continue
+            scope_recs.append(recs[i])
         scope_recs.reverse()
     locs = []
     for rec in scope_recs:
@@ -327,17 +416,26 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
                 pass
     # Includer climb: for a taint inside a file reached by include, add the
     # includer's own records (and its ancestors) that ran before the call site.
-    cur = frame.get('parent')
+    # A function-call frame is its own scope: its caller's statements are not
+    # part of the callee, so a call frame never climbs.
+    cur = frame.get('parent') if frame_kind != 'call' else None
     child_begin = begin_seq
     while cur is not None:
         ancestor = _frame_obj(frames, cur)
-        if ancestor.get('kind') != 'include':
+        # Only a genuine file inclusion contributes the caller's prefix; a
+        # function-call ancestor is a different request phase and must not leak
+        # its statements into this callee's scope.
+        if _frame_effective_kind(frames, ancestor, ctx) != 'include':
             break
         a_span = frame_span(frames, cur)
         a_begin = int(a_span[0])
         for i in range(len(recs)):
             ms = min_seqs[i]
             if ms is None or ms < a_begin or ms >= child_begin:
+                continue
+            if frame_kinds.get(frames_of[i]) == 'call':
+                # A callee body executed in the middle of the includer is not part
+                # of the caller's own statement flow.
                 continue
             if _frame_within(frames_of[i], cur):
                 p = (recs[i] or {}).get('path') or ''
@@ -346,9 +444,10 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
                     locs.append(f"{p}:{int(ln)}")
         child_begin = a_begin
         cur = ancestor.get('parent')
-    stop_by = 'frame_call' if frame.get('kind') == 'call' else 'frame_body'
+    stop_by = 'frame_call' if frame_kind == 'call' else 'frame_body'
     return scope_recs, locs, {'stop_by': stop_by, 'stop_index': begin_idx,
-                              'stop_loc': locs[0] if locs else None}
+                              'stop_loc': locs[0] if locs else None,
+                              'frame_kind': frame_kind}
 
 
 def record_taint_source(taint, ctx):
@@ -451,7 +550,16 @@ def compress_consecutive(items):
         out.append(it)
         prev = it
     ctx = _LAST_TRACE_CTX if isinstance(_LAST_TRACE_CTX, dict) else None
-    if ctx is not None and out and all(isinstance(x, str) for x in out):
+    # Frame-based scopes already contain the include closure; re-expanding every
+    # loc list would duplicate those lines and could pull in locs outside the
+    # dynamic frame.  The include expansion is only a legacy-mode remedy.
+    use_expansion = True
+    if ctx is not None:
+        try:
+            use_expansion = _ctx_trace_frames(ctx) is None
+        except Exception:
+            use_expansion = True
+    if ctx is not None and use_expansion and out and all(isinstance(x, str) for x in out):
         try:
             from ..helpers.ast_var_include import expand_includes_in_locs
 
