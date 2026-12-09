@@ -402,18 +402,25 @@ def _frame_body_funcid(frames, frames_of, ctx, recs, frame_id):
     return body_fid
 
 
-def _record_in_function_body(ctx, rec, frames, frames_of, i, recs):
-    """S58: True when ``rec`` executes inside the function body of its frame.
+def _record_in_function_body(ctx, rec, frames, frames_of, i, recs, stop_frame_id):
+    """S58: True when ``rec`` executes inside a function body *below* ``stop``.
 
     The frame kind is not consulted: the funcid carried by the executed AST
     nodes decides.  Include-expanded statements keep the included file's
     TOPLEVEL funcid, so an include is never deducted as a whole; only records
     whose funcid equals the body funcid of their innermost frame (i.e. code
-    inside a function, recursion included) are deducted.
+    inside a function, recursion included) are deducted.  Records that live in
+    the stop frame itself are caller-side code (their own function body when
+    the taint is inside a function), so they stay.
     """
     frame_id = frames_of[i]
     if frame_id is None:
         return False
+    try:
+        if stop_frame_id is not None and int(frame_id) == int(stop_frame_id):
+            return False
+    except Exception:
+        pass
     body_fid = _frame_body_funcid(frames, frames_of, ctx, recs, frame_id)
     if body_fid is None:
         return False
@@ -494,7 +501,7 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                     continue
                 if not _frame_within_chain(frames, frames_of[i], cur):
                     continue
-                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, cur):
                     continue
                 if _is_bootstrap_path(recs[i].get('path')):
                     continue
@@ -520,7 +527,7 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                     continue
                 if not _frame_within_chain(frames, frames_of[i], cur):
                     continue
-                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, cur):
                     continue
                 if id(recs[i]) in seen:
                     continue
@@ -539,7 +546,7 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                     continue
                 if not _frame_within_chain(frames, frames_of[i], cur):
                     continue
-                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, cur):
                     continue
                 if id(recs[i]) in seen:
                     continue
@@ -560,7 +567,7 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 continue
             if not _frame_within_chain(frames, frames_of[i], parent_id):
                 continue
-            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, parent_id):
                 continue
             if _is_bootstrap_path(recs[i].get('path')):
                 continue
@@ -599,7 +606,7 @@ def _collect_call_post_recs(*, frames, frame, frame_kinds, frames_of, min_seqs,
             continue
         if not _frame_within_chain(frames, frames_of[i], parent_id):
             continue
-        if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+        if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, parent_id):
             continue
         if _is_bootstrap_path(recs[i].get('path')):
             continue
@@ -961,7 +968,7 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
             # S57: function bodies are their own scope (funcid changes, or a
             # recursive call re-enters the same funcid); only the call-site
             # record (which lives in this frame) stays.  Includes are kept.
-            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, frame_id):
                 continue
             scope_recs.append(recs[i])
         scope_recs.reverse()
@@ -993,7 +1000,7 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
             ms = min_seqs[i]
             if ms is None or ms < a_begin or ms >= child_begin:
                 continue
-            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs):
+            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, cur):
                 # A callee body executed in the middle of the includer is not part
                 # of the caller's own statement flow.
                 continue
