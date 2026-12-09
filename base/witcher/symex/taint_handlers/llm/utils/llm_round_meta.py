@@ -225,21 +225,57 @@ def _pattern_fallback_map_from_llm_response(parsed: dict, ctx: dict, this_obj: s
     return taints, intermediates
 
 
-def _map_llm_response(parsed: dict, ctx: dict, this_obj: str) -> Tuple[List, List]:
-    from ..core.llm_response import map_llm_taints_to_nodes
+def _map_one_llm_item(it: dict, ctx: dict, this_obj: str) -> Tuple[List, bool]:
+    """Map one LLM item: exact/fuzzy name match -> pattern fallback -> seq fallback."""
+    from ..core.llm_response import map_llm_taints_to_nodes, _map_llm_item_to_node_by_seq
 
-    mapped_taints = map_llm_taints_to_nodes(parsed.get('taints') or [], ctx, this_obj=this_obj)
-    mapped_intermediates = map_llm_taints_to_nodes(parsed.get('intermediates') or [], ctx, this_obj=this_obj)
-    if mapped_taints or mapped_intermediates:
-        return mapped_taints, mapped_intermediates
-    fallback_taints, fallback_intermediates = _pattern_fallback_map_from_llm_response(parsed, ctx, this_obj)
-    mapped_taints = map_llm_taints_to_nodes(fallback_taints, ctx, this_obj=this_obj)
-    mapped_intermediates = map_llm_taints_to_nodes(fallback_intermediates, ctx, this_obj=this_obj)
-    if isinstance(ctx, dict):
+    mapped = map_llm_taints_to_nodes([it], ctx, this_obj=this_obj)
+    if mapped:
+        return mapped, False
+    fb_taints, _ = _pattern_fallback_map_from_llm_response({'taints': [it]}, ctx, this_obj)
+    if fb_taints:
+        mapped = map_llm_taints_to_nodes(fb_taints, ctx, this_obj=this_obj)
+        if mapped:
+            return mapped, True
+    single = _map_llm_item_to_node_by_seq(it, ctx, this_obj=this_obj)
+    if single:
+        return [single], True
+    return [], False
+
+
+def _map_llm_items(items: list, ctx: dict, this_obj: str) -> Tuple[List, List, bool]:
+    out: List = []
+    seen = set()
+    fallback_items: List = []
+    used = False
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        mapped, used_fb = _map_one_llm_item(it, ctx, this_obj)
+        if used_fb:
+            used = True
+            fallback_items.append({'seq': it.get('seq'), 'type': it.get('type'), 'name': it.get('name')})
+        for m in mapped:
+            try:
+                k = (int(m.get('id')), int(m.get('seq')))
+            except Exception:
+                out.append(m)
+                continue
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(m)
+    return out, fallback_items, used
+
+
+def _map_llm_response(parsed: dict, ctx: dict, this_obj: str) -> Tuple[List, List]:
+    mapped_taints, fb_t, used_t = _map_llm_items(parsed.get('taints') or [], ctx, this_obj)
+    mapped_intermediates, fb_i, used_i = _map_llm_items(parsed.get('intermediates') or [], ctx, this_obj)
+    if (used_t or used_i) and isinstance(ctx, dict):
         ctx['_llm_last_parse_fallback'] = {
-            'taints': fallback_taints,
-            'intermediates': fallback_intermediates,
-            'used': bool(mapped_taints or mapped_intermediates),
+            'taints': fb_t,
+            'intermediates': fb_i,
+            'used': True,
         }
     return mapped_taints, mapped_intermediates
 

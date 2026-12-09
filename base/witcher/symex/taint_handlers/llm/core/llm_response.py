@@ -1353,6 +1353,61 @@ def map_llm_taints_to_nodes(llm_taints, ctx, *, this_obj: str = ''):
     return out
 
 
+def _map_llm_item_to_node_by_seq(it, ctx, *, this_obj: str = ''):
+    """Last-resort bind for an unmapped LLM item: use the trace record for its seq.
+
+    Only used after name-based mapping failed.  Conservative: the trace record
+    must have exactly one candidate of the requested type (or exactly one
+    mappable candidate overall); ambiguous records are skipped.
+    """
+    if not isinstance(it, dict):
+        return None
+    try:
+        seq = int(it.get('seq'))
+    except Exception:
+        return None
+    nodes = ctx.get('nodes') or {}
+    children_of = ctx.get('children_of') or {}
+    recs = ctx.get('trace_index_records') or []
+    seq_to_idx = ctx.get('trace_seq_to_index') or {}
+    tt_llm = (it.get('type') or '').strip()
+    rec = _record_for_seq(seq, recs, seq_to_idx)
+    if not isinstance(rec, dict):
+        return None
+    node_ids = [x for x in (rec.get('node_ids') or []) if isinstance(x, int)]
+    if not node_ids:
+        return None
+    mappable = {'AST_VAR', 'AST_PROP', 'AST_DIM', 'AST_METHOD_CALL', 'AST_CALL', 'AST_STATIC_CALL'}
+
+    def _cands(types):
+        out = []
+        for nid in node_ids:
+            nx = nodes.get(nid) or {}
+            nt = (nx.get('type') or '').strip()
+            if nt in types:
+                out.append((nid, nt))
+        return out
+
+    cands = _cands({tt_llm}) if tt_llm in mappable else []
+    used_type = tt_llm
+    if not cands:
+        cands = _cands(mappable)
+        used_type = ''
+    if len(cands) != 1:
+        return None
+    nid, nt = cands[0]
+    try:
+        src = _node_source_str_with_this(nid, nt, nodes, children_of, this_obj)
+    except Exception:
+        src = ''
+    if not src:
+        src = ((nodes.get(nid) or {}).get('name') or '')
+    lg = ctx.get('logger') if isinstance(ctx, dict) else None
+    if lg is not None:
+        lg.debug('llm_map_seq_fallback', seq=seq, llm_type=tt_llm, picked_id=nid, picked_type=nt, type_fallback=(not used_type))
+    return {'id': nid, 'type': nt, 'seq': seq, 'name': (src or '').replace('.', '->')}
+
+
 def _expand_var_components(taint_node: dict, ctx, *, this_obj: str = '') -> list:
     """Expand a variable-like node taint into its AST component vars/props/dims."""
     if not isinstance(taint_node, dict) or not isinstance(ctx, dict):
