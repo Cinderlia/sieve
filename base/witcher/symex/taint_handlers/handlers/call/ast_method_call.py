@@ -896,6 +896,60 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
     if def_seq is None:
         def_seq = int(scope_range.get('start_seq'))
 
+    # S51: a call-taint slice is caller-side arguments U callee body, the same
+    # semantics as the var-taint frame slice in ast_var.  The caller records
+    # are appended as rows so call taints no longer lose the argument origin.
+    call_meta = None
+    call_layers = 0
+    callee_frame = scope_range.get('callee_frame')
+    if scope_range.get('stop_by') == 'frame_call' and isinstance(callee_frame, dict):
+        try:
+            from ..expr import ast_var
+            frames = ast_var._ctx_trace_frames(ctx)
+            if frames:
+                min_seqs, frames_of = ast_var._rec_frame_index(frames, recs, ctx)
+                caller_recs = []
+                call_meta, call_layers = ast_var._collect_call_caller_recs(
+                    frames=frames, frame=callee_frame,
+                    frame_kinds=ast_var._frame_kind_map(frames, ctx),
+                    frames_of=frames_of, min_seqs=min_seqs, recs=recs,
+                    scope_recs=caller_recs,
+                )
+                seen = set()
+                for r in rows or []:
+                    seen.add((int(r.get('seq') or 0),
+                              (r.get('path') or '').strip(),
+                              int(r.get('line') or 0)))
+                for rec in caller_recs:
+                    seqs = (rec or {}).get('seqs') or []
+                    try:
+                        seq_i = int(min(seqs))
+                    except Exception:
+                        continue
+                    path = (rec.get('path') or '').strip()
+                    line = rec.get('line')
+                    if not path or line is None:
+                        continue
+                    key = (seq_i, path, int(line))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    fid = None
+                    for nid in (rec.get('node_ids') or [])[:1]:
+                        try:
+                            fid = (nodes.get(int(nid)) or {}).get('funcid')
+                        except Exception:
+                            fid = None
+                    rows.append({
+                        'seq': seq_i, 'id': 0,
+                        'funcid': int(fid) if fid is not None else None,
+                        'path': path, 'line': int(line),
+                    })
+                rows.sort(key=lambda r: (int(r.get('seq') or 0), int(r.get('line') or 0)))
+        except Exception:
+            call_meta = None
+            call_layers = 0
+
     out = {
         'call_id': call_id_i,
         'call_seq': call_seq_i,
@@ -909,6 +963,8 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
         'call_loc': scope_range.get('call_loc'),
         'call_loc_start_rec_index': scope_range.get('start_rec_index'),
         'call_loc_stop_rec_index': scope_range.get('stop_rec_index'),
+        'call_layers': int(call_layers),
+        'call_param_arg': call_meta,
     }
     try:
         from ..expr.ast_var import record_scope_debug
@@ -938,6 +994,9 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
             'scope_end_seq': int(scope_range.get('end_seq')),
             'stop_seq': scope_range.get('stop_seq'),
             'n_rows': len(rows or []),
+            'call_layers': int(call_layers),
+            'call_params': [p.get('name') for p in ((call_meta or {}).get('params') or [])],
+            'call_by_ref': bool((call_meta or {}).get('by_ref')),
             'row_paths': row_paths[:8],
             'callee': ({
                 'id': callee.get('id'),

@@ -371,6 +371,11 @@ def _call_frame_meta(frame, recs=None):
     }
 
 
+def _is_bootstrap_path(path):
+    """True for the coverage auto-prepend helper (`enable_cc.php`)."""
+    return (path or '').strip().rsplit('/', 1)[-1].lower() == 'enable_cc.php'
+
+
 def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs,
                               recs, scope_recs):
     """Seq-decreasing caller slice + by-ref continuation for a call frame.
@@ -407,6 +412,8 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                     continue
                 if frames_of[i] != cur:
                     continue
+                if _is_bootstrap_path(recs[i].get('path')):
+                    continue
                 if include_sites:
                     loc = (_norm_loc_path(recs[i].get('path')), recs[i].get('line'))
                     if loc not in include_sites:
@@ -425,6 +432,8 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 if ms is None or ms < a_begin or ms >= child_begin:
                     continue
                 if frame_kinds.get(frames_of[i]) == 'call':
+                    continue
+                if _is_bootstrap_path(recs[i].get('path')):
                     continue
                 if not _frame_within_chain(frames, frames_of[i], cur):
                     continue
@@ -464,11 +473,36 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 continue
             if frames_of[i] != parent_id:
                 break
+            if _is_bootstrap_path(recs[i].get('path')):
+                continue
             if id(recs[i]) in seen:
                 continue
             scope_recs.append(recs[i])
             seen.add(id(recs[i]))
     return meta, layers
+
+
+def _rec_frame_index(frames, recs, ctx):
+    """Per-record minimum trace seq and innermost frame id (cached on ctx)."""
+    cache = ctx.get('_trace_rec_frame_cache') if isinstance(ctx, dict) else None
+    if isinstance(cache, dict) and cache.get('recs_id') == id(recs) \
+            and cache.get('frames_id') == id(frames):
+        return cache.get('min_seq') or [], cache.get('frame') or []
+    min_seqs = []
+    frames_of = []
+    for rec in recs:
+        ss = (rec or {}).get('seqs') or []
+        try:
+            ms = int(min(ss))
+        except Exception:
+            ms = None
+        min_seqs.append(ms)
+        frames_of.append(_innermost_frame_id(frames, ms) if ms is not None else None)
+    cache = {'recs_id': id(recs), 'frames_id': id(frames),
+             'min_seq': min_seqs, 'frame': frames_of}
+    if isinstance(ctx, dict):
+        ctx['_trace_rec_frame_cache'] = cache
+    return min_seqs, frames_of
 
 
 def _collect_frame_scope_records(*, start_idx, funcid, ctx):
@@ -506,25 +540,7 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
     if begin_idx is None or end_idx is None:
         return None
 
-    cache = ctx.get('_trace_rec_frame_cache') if isinstance(ctx, dict) else None
-    if not (isinstance(cache, dict) and cache.get('recs_id') == id(recs)
-            and cache.get('frames_id') == id(frames)):
-        min_seqs = []
-        frames_of = []
-        for rec in recs:
-            ss = (rec or {}).get('seqs') or []
-            try:
-                ms = int(min(ss))
-            except Exception:
-                ms = None
-            min_seqs.append(ms)
-            frames_of.append(_innermost_frame_id(frames, ms) if ms is not None else None)
-        cache = {'recs_id': id(recs), 'frames_id': id(frames),
-                 'min_seq': min_seqs, 'frame': frames_of}
-        if isinstance(ctx, dict):
-            ctx['_trace_rec_frame_cache'] = cache
-    min_seqs = cache.get('min_seq') or []
-    frames_of = cache.get('frame') or []
+    min_seqs, frames_of = _rec_frame_index(frames, recs, ctx)
 
     def _frame_within(fid, target):
         cur = fid
