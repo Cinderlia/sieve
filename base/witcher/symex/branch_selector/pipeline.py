@@ -192,7 +192,21 @@ def _write_branch_selector_process_exit(
     traceback_text: str = "",
     extra: Optional[Dict[str, object]] = None,
 ) -> None:
-    return
+    try:
+        path = os.path.join(os.path.abspath(run_dir or os.getcwd()), "branch_selector", "logs", "process_exit.json")
+        obj = {
+            "ts": time.time(),
+            "status": status,
+            "stage": stage,
+            "message": message,
+            "error_type": error_type,
+            "traceback": (traceback_text or "")[-8000:],
+            "extra": dict(extra or {}),
+        }
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2))
+    except Exception:
+        return
 
 
 class BranchSelectorHeartbeat:
@@ -838,7 +852,23 @@ def _write_flush_debug_state(
     phase: str,
     extra: Optional[Dict[str, object]] = None,
 ) -> None:
-    return
+    if logger is None:
+        return
+    try:
+        base_dir = getattr(logger, "base_dir", "") or "."
+        path = os.path.join(base_dir, "logs", "flush_debug.jsonl")
+        obj = {
+            "ts": time.time(),
+            "prompt_prefix": prompt_prefix,
+            "prompt_index": prompt_index,
+            "phase": phase,
+            "extra": dict(extra or {}),
+        }
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except Exception:
+        return
 
 
 def _clear_branch_selector_logs(base_dir: str) -> None:
@@ -3007,7 +3037,36 @@ async def run_pipeline(
 
     try:
         watchdog_task = _create_task(trace_master_watchdog())
-        await asyncio.gather(producer(), consumer(), sql_consumer(), xss_consumer(), cmd_consumer())
+        consumer_tasks = [
+            _create_task(producer()),
+            _create_task(consumer()),
+            _create_task(sql_consumer()),
+            _create_task(xss_consumer()),
+            _create_task(cmd_consumer()),
+        ]
+        try:
+            done, pending = await asyncio.wait(consumer_tasks, return_when=asyncio.FIRST_EXCEPTION)
+        except Exception:
+            for t in consumer_tasks:
+                t.cancel()
+            await asyncio.gather(*consumer_tasks, return_exceptions=True)
+            raise
+        first_error = None
+        for t in done:
+            exc = t.exception()
+            if exc is not None and first_error is None:
+                first_error = exc
+        if first_error is not None:
+            if logger is not None:
+                logger.error("consumer_failed", error_type=type(first_error).__name__, error=str(first_error))
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if not watchdog_task.done():
+                watchdog_task.cancel()
+                await asyncio.gather(watchdog_task, return_exceptions=True)
+            raise first_error
         if logger is not None:
             logger.info(
                 "consumer_gather_done",
