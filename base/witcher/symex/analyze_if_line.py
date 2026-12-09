@@ -3992,7 +3992,7 @@ def _parse_analyze_llm_temperature_from_config(cfg_raw: dict) -> float:
 
 def _parse_retry_counts_from_config(cfg_raw: dict) -> dict:
     if not isinstance(cfg_raw, dict):
-        return {'llm_json_retry_attempts': 3, 'symbolic_prompt_retry_attempts': 1}
+        return {'llm_json_retry_attempts': 3, 'symbolic_prompt_retry_attempts': 1, 'retry_on_db_empty': False}
     sec = cfg_raw.get('analyze_if')
     if not isinstance(sec, dict):
         sec = cfg_raw.get('analyze_if_line')
@@ -4008,7 +4008,7 @@ def _parse_retry_counts_from_config(cfg_raw: dict) -> dict:
         bi = int(b) if b is not None else 1
     except Exception:
         bi = 1
-    return {'llm_json_retry_attempts': max(1, ai), 'symbolic_prompt_retry_attempts': max(0, bi)}
+    return {'llm_json_retry_attempts': max(1, ai), 'symbolic_prompt_retry_attempts': max(0, bi), 'retry_on_db_empty': bool(sec.get('retry_on_db_empty', False))}
 
 def _extract_json_text(text: str) -> Optional[str]:
     if not isinstance(text, str):
@@ -4507,6 +4507,8 @@ def _run_analyze_once(
                 out['symbolic_prompt_path'] = rr.get('prompt_path')
                 out['symbolic_response_path'] = rr.get('response_path')
                 out['symbolic_response_json_path'] = rr.get('response_json_path')
+                if isinstance(rr.get('db_search'), dict):
+                    out['db_search'] = dict(rr.get('db_search') or {})
                 logger.info('write_symbolic_prompt', prompt_path=out.get('symbolic_prompt_path'), llm_mode=True, test_mode=False)
                 try:
                     logger.info(
@@ -4705,6 +4707,21 @@ def run_analyze_job(
                 slice_signal=slice_signal,
             )
             if not symbolic_empty:
+                break
+            # A database exploration already answered "nothing usable in the DB";
+            # rerunning the whole analyze repeats that expensive search (S61).
+            db_info = last_obj.get('db_search') if isinstance(last_obj, dict) else None
+            if isinstance(db_info, dict) and bool(db_info.get('triggered')) and not bool(retry_cfg.get('retry_on_db_empty')):
+                try:
+                    logger.info(
+                        'symbolic_retry_skipped_db_empty',
+                        seq=int(seq),
+                        db_ok=bool(db_info.get('ok')),
+                        budget_exhausted=bool(db_info.get('budget_exhausted')),
+                        attempt=int(attempt_idx) + 1,
+                    )
+                except Exception:
+                    pass
                 break
         return last_obj if isinstance(last_obj, dict) else {}
     finally:

@@ -1060,6 +1060,7 @@ def _run_db_search_from_symbolic_request(
     return {
         "ok": not bool(fatal_error),
         "error": fatal_error,
+        "budget_exhausted": fatal_error == "db_search_budget_exceeded",
         "solutions": [dict(x) for x in (solutions or []) if isinstance(x, dict)],
         "external_seed_paths": list(external_seed_paths or []),
         "external_seed_records": [dict(x) for x in (external_seed_records or []) if isinstance(x, dict)],
@@ -1213,6 +1214,7 @@ def run_symbolic_prompt(
                     "triggered": True,
                     "ok": False,
                     "error": str(db_search_result.get("error") or ""),
+                    "budget_exhausted": bool(db_search_result.get("budget_exhausted")),
                     "fatal_error_detail": dict(db_search_result.get("fatal_error_detail") or {}),
                     "db_search_run_dir": str(db_search_result.get("db_search_run_dir") or ""),
                     "sql_log_paths": list(db_search_result.get("sql_log_paths") or []),

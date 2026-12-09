@@ -5,6 +5,7 @@ import signal
 import traceback
 
 from .config import DBSearchRuntimeConfig, build_db_search_run_dir, load_db_search_runtime_config
+from .budget import DBBudgetExceeded, clear_budget, ensure_budget, set_budget
 from .db_recover import start_db_recover_daemon
 from .debug_log import append_jsonl_event, append_runtime_debug_log
 from .models import DBSearchRequest, DBSearchState, PhaseName
@@ -83,18 +84,22 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
                 },
             )
     try:
+        set_budget(float(getattr(runtime_cfg, "max_seconds", 0.0) or 0.0))
         if interrupted["flag"]:
             raise KeyboardInterrupt(interrupted["signal"] or "interrupt")
+        ensure_budget("goal_abstraction")
         state = run_goal_abstraction_phase(request, state)
         if state.fatal_error:
             return state
         if interrupted["flag"]:
             raise KeyboardInterrupt(interrupted["signal"] or "interrupt")
+        ensure_budget("schema_discovery")
         state = run_schema_discovery_phase(runtime_cfg, state)
         if state.fatal_error:
             return state
         if interrupted["flag"]:
             raise KeyboardInterrupt(interrupted["signal"] or "interrupt")
+        ensure_budget("candidate_lookup")
         state = run_candidate_lookup_phase(runtime_cfg, state)
         if state.fatal_error:
             return state
@@ -102,11 +107,13 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
         if state.current_phase == PhaseName.SCHEMA_DISCOVERY and state.fallback_to_schema_used:
             if interrupted["flag"]:
                 raise KeyboardInterrupt(interrupted["signal"] or "interrupt")
+            ensure_budget("schema_discovery_fallback")
             state = run_schema_discovery_phase(runtime_cfg, state)
             if state.fatal_error:
                 return state
             if interrupted["flag"]:
                 raise KeyboardInterrupt(interrupted["signal"] or "interrupt")
+            ensure_budget("candidate_lookup_fallback")
             state = run_candidate_lookup_phase(runtime_cfg, state)
             if state.fatal_error:
                 return state
@@ -115,6 +122,7 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
             state.current_phase = PhaseName.FINALIZE
         if interrupted["flag"]:
             raise KeyboardInterrupt(interrupted["signal"] or "interrupt")
+        ensure_budget("finalize")
         state = run_finalize_phase(runtime_cfg, state)
         append_jsonl_event(
             run_dir=state.run_dir,
@@ -129,6 +137,26 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
                 "candidate_found": bool(state.candidate_found),
                 "candidate_impossible": bool(state.candidate_impossible),
             },
+        )
+        return state
+    except DBBudgetExceeded as ex:
+        detail = {
+            "kind": "db_search_budget_exceeded",
+            "phase": str(getattr(state, "current_phase", "") or ""),
+            "stage": str(ex.stage),
+            "budget_seconds": float(ex.budget_seconds),
+        }
+        state.fatal_error = "db_search_budget_exceeded"
+        state.fatal_error_detail = detail
+        state.final_output = {"error": state.fatal_error, "fatal_error_detail": detail}
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="errors",
+            payload=detail,
+        )
+        append_runtime_debug_log(
+            run_dir=state.run_dir,
+            message="pipeline budget exceeded in %s (budget %.1fs)" % (str(ex.stage), float(ex.budget_seconds)),
         )
         return state
     except KeyboardInterrupt as ex:
@@ -171,6 +199,7 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
         )
         return state
     finally:
+        clear_budget()
         if recover_daemon is not None:
             try:
                 recover_daemon.stop()

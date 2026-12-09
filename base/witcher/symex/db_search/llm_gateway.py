@@ -10,6 +10,7 @@ from llm_utils import get_default_client
 from llm_utils.taint.taint_llm_calls import chat_text_with_retries
 
 from .debug_log import append_jsonl_event, append_runtime_debug_log, archive_llm_exchange
+from .budget import ensure_budget
 from .models import BranchSliceContext, DBQueryPlan, DBSearchRequest, DBSearchState, ExternalInputSnapshot, FilteredQueryPayload, PhaseName, PhaseOutcome, SearchGoal
 
 
@@ -279,6 +280,7 @@ def run_text_llm_call(
     role: str = "planner",
 ) -> str:
     """Call the configured LLM and return raw text."""
+    ensure_budget("llm_call:%s" % str(phase or ""))
     client = get_default_client()
     append_jsonl_event(
         run_dir=run_dir,

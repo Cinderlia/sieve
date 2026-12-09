@@ -22,13 +22,26 @@ class DBSearchRuntimeConfig:
     candidate_round_limit: int = 10
     finalize_round_limit: int = 5
     candidate_schema_fallback_limit: int = 1
+    max_seconds: float = 180.0
 
 
 def load_db_search_runtime_config(config_path: Optional[str] = None) -> DBSearchRuntimeConfig:
     """Load app/db settings from the existing symex configuration files."""
     app_cfg = load_symex_app_config(config_path=config_path)
     db_cfg = load_db_query_config_from_raw(app_cfg.raw if hasattr(app_cfg, "raw") else {})
-    return DBSearchRuntimeConfig(app_config=app_cfg, db_config=db_cfg)
+    raw = app_cfg.raw if hasattr(app_cfg, "raw") else {}
+    sec = raw.get("db_search") if isinstance(raw, dict) else None
+    if not isinstance(sec, dict):
+        sec = {}
+    try:
+        max_seconds = float(sec.get("max_seconds", 180.0))
+    except Exception:
+        max_seconds = 180.0
+    return DBSearchRuntimeConfig(
+        app_config=app_cfg,
+        db_config=db_cfg,
+        max_seconds=max(0.0, max_seconds),
+    )
 
 
 def build_db_search_run_dir(runtime_cfg: DBSearchRuntimeConfig, run_dir: str = "") -> str:
