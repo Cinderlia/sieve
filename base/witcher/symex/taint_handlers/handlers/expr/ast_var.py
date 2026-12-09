@@ -410,7 +410,7 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 ms = min_seqs[i]
                 if ms is None or ms < a_begin or ms >= child_begin:
                     continue
-                if frames_of[i] != cur:
+                if not _frame_within_chain(frames, frames_of[i], cur):
                     continue
                 if _is_bootstrap_path(recs[i].get('path')):
                     continue
@@ -424,14 +424,13 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
                 seen.add(id(recs[i]))
             break
         if a_kind == 'include':
-            # The includer's own statements up to the call site; callee bodies
-            # that ran earlier are separate scopes and do not join.
+            # The includer's own statements up to the call site.  S55: going
+            # backwards in trace order means the code already ran, so earlier
+            # callee bodies join too instead of being filtered out.
             include_sites.add((_norm_loc_path(anc.get('site_path')), anc.get('site_line')))
             for i in range(len(recs)):
                 ms = min_seqs[i]
                 if ms is None or ms < a_begin or ms >= child_begin:
-                    continue
-                if frame_kinds.get(frames_of[i]) == 'call':
                     continue
                 if _is_bootstrap_path(recs[i].get('path')):
                     continue
@@ -471,8 +470,8 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
             ms = min_seqs[i]
             if ms is None or ms <= end_seq:
                 continue
-            if frames_of[i] != parent_id:
-                break
+            if not _frame_within_chain(frames, frames_of[i], parent_id):
+                continue
             if _is_bootstrap_path(recs[i].get('path')):
                 continue
             if id(recs[i]) in seen:
@@ -480,6 +479,42 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
             scope_recs.append(recs[i])
             seen.add(id(recs[i]))
     return meta, layers
+
+
+def _collect_call_post_recs(*, frames, frame, frames_of, min_seqs, recs, scope_recs):
+    """S56: caller statements executed after the callee returns.
+
+    The call's return value is treated as a taint, so the caller keeps using
+    it and the statement flow that follows the call belongs to the slice.  The
+    whole parent frame subtree is taken (S54/S55: no tightening); the caller
+    chain itself is bounded by the parent frame, not chased further.
+    """
+    from branch_selector.trace.trace_frames import frame_span
+    parent_id = frame.get('parent')
+    if parent_id is None:
+        return 0
+    parent = _frame_obj(frames, parent_id)
+    p_span = frame_span(frames, parent_id)
+    if not parent or not p_span:
+        return 0
+    end_seq = int(frame.get('end_seq') or 0)
+    p_end = int(p_span[1])
+    seen = set(id(r) for r in scope_recs)
+    added = 0
+    for i in range(len(recs)):
+        ms = min_seqs[i]
+        if ms is None or ms <= end_seq or ms > p_end:
+            continue
+        if not _frame_within_chain(frames, frames_of[i], parent_id):
+            continue
+        if _is_bootstrap_path(recs[i].get('path')):
+            continue
+        if id(recs[i]) in seen:
+            continue
+        scope_recs.append(recs[i])
+        seen.add(id(recs[i]))
+        added += 1
+    return added
 
 
 def _rec_frame_index(frames, recs, ctx):
@@ -829,10 +864,8 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
                 break
             if not _frame_within(frames_of[i], frame_id):
                 continue
-            if is_root_frame and frame_kinds.get(frames_of[i]) == 'call':
-                # The main script's scope is the request-level statement flow;
-                # callee bodies only join when the taint itself sits inside them.
-                continue
+            # S54: no tightening.  Callee bodies that already returned before
+            # the taint are part of the executed flow seen by this frame.
             scope_recs.append(recs[i])
         scope_recs.reverse()
     locs = []

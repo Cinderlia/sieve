@@ -920,31 +920,47 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
                     seen.add((int(r.get('seq') or 0),
                               (r.get('path') or '').strip(),
                               int(r.get('line') or 0)))
-                for rec in caller_recs:
-                    seqs = (rec or {}).get('seqs') or []
-                    try:
-                        seq_i = int(min(seqs))
-                    except Exception:
-                        continue
-                    path = (rec.get('path') or '').strip()
-                    line = rec.get('line')
-                    if not path or line is None:
-                        continue
-                    key = (seq_i, path, int(line))
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    fid = None
-                    for nid in (rec.get('node_ids') or [])[:1]:
+
+                def _append_recs(scope_list):
+                    for rec in scope_list:
+                        seqs = (rec or {}).get('seqs') or []
                         try:
-                            fid = (nodes.get(int(nid)) or {}).get('funcid')
+                            seq_i = int(min(seqs))
                         except Exception:
-                            fid = None
-                    rows.append({
-                        'seq': seq_i, 'id': 0,
-                        'funcid': int(fid) if fid is not None else None,
-                        'path': path, 'line': int(line),
-                    })
+                            continue
+                        path = (rec.get('path') or '').strip()
+                        line = rec.get('line')
+                        if not path or line is None:
+                            continue
+                        key = (seq_i, path, int(line))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        fid = None
+                        for nid in (rec.get('node_ids') or [])[:1]:
+                            try:
+                                fid = (nodes.get(int(nid)) or {}).get('funcid')
+                            except Exception:
+                                fid = None
+                        rows.append({
+                            'seq': seq_i, 'id': 0,
+                            'funcid': int(fid) if fid is not None else None,
+                            'path': path, 'line': int(line),
+                        })
+
+                _append_recs(caller_recs)
+                # S56: the returned value is a taint; keep tracing the caller
+                # statements that consume it after the callee returns.
+                post_recs = []
+                post_n = ast_var._collect_call_post_recs(
+                    frames=frames, frame=callee_frame,
+                    frames_of=frames_of, min_seqs=min_seqs, recs=recs,
+                    scope_recs=post_recs,
+                )
+                _append_recs(post_recs)
+                if post_n:
+                    call_meta = dict(call_meta or {})
+                    call_meta['post_call_records'] = int(post_n)
                 rows.sort(key=lambda r: (int(r.get('seq') or 0), int(r.get('line') or 0)))
         except Exception:
             call_meta = None
