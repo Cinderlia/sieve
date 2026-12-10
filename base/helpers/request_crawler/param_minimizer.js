@@ -837,6 +837,20 @@ function ensurePmProgress(baseAppdir){
     return {fn, data, progress:data._meta.param_minimizer};
 }
 
+let activeProgressFn = null;
+let activeProgressData = null;
+
+function persistPmProgress(){
+    if (!activeProgressFn || !activeProgressData){
+        return;
+    }
+    try {
+        fs.writeFileSync(activeProgressFn, JSON.stringify(activeProgressData, null, 2));
+    } catch (e) {
+        console.log(`[PM] warning: failed to write progress file: ${e && e.message ? e.message : e}`);
+    }
+}
+
 function markPmProgress(progressObj, url, status, error, location, debug){
     let entry = {
         done: true,
@@ -847,6 +861,8 @@ function markPmProgress(progressObj, url, status, error, location, debug){
     if (location) entry.location = location;
     if (debug && typeof debug === "object" && Object.keys(debug).length > 0) entry.debug = debug;
     progressObj.completed[url] = entry;
+    // S80: persist every terminal state (static-skip / pre-skip included), not only add.
+    persistPmProgress();
 }
 
 function nextId(requestsFound){
@@ -951,6 +967,21 @@ async function main(){
             "--disable-gpu"
         ]
     });
+
+    // S80: close the browser and flush progress on Ctrl-C / SIGTERM.
+    let shuttingDown = false;
+    const shutdown = async (sig) => {
+        if (shuttingDown) {
+            return;
+        }
+        shuttingDown = true;
+        console.log(`[PM] ${sig} received; closing browser and flushing progress`);
+        try { persistPmProgress(); } catch (ex) {}
+        try { await browser.close(); } catch (ex) {}
+        process.exit(130);
+    };
+    process.on("SIGINT", () => { shutdown("SIGINT"); });
+    process.on("SIGTERM", () => { shutdown("SIGTERM"); });
     const page = await browser.newPage();
     await setupPmPage(page);
     page.__phase = "login";
@@ -982,6 +1013,8 @@ async function main(){
 
     let {fn, data} = ensureAflRequestData(cfg.baseAppdir);
     let {fn: progressFn, data: progressFileData, progress: progressData} = ensurePmProgress(cfg.baseAppdir);
+    activeProgressFn = progressFn;
+    activeProgressData = progressFileData;
     let reqs = data.requestsFound;
     let nid = nextId(reqs);
 
@@ -1319,13 +1352,22 @@ async function main(){
         let curPost = {...allPost};
         let curCookie = {...allCookie};
         await waitForReloginIdle(`minimizing ${baseUrl}`);
-        const min = await withTimeout(minimizeForUrl(workerPage, baseUrl, curGet, curPost, curCookie, cfg.baseSite), 25000).catch(() => null);
+        let min = null;
+        let minError = null;
+        try {
+            min = await withTimeout(minimizeForUrl(workerPage, baseUrl, curGet, curPost, curCookie, cfg.baseSite), 25000);
+        } catch (e) {
+            minError = e;
+        }
+        if (minError){
+            console.log(`[PM] warning: minimization failed for ${baseUrl}: ${minError && minError.message ? minError.message : minError}; keeping all params`);
+        }
         const finalMin = min && min.result === "add" ? min : {
             result: "add",
             getParams: {...curGet},
             postParams: {...curPost},
             cookieParams: {...curCookie},
-            keepReason: "min-timeout-or-error"
+            keepReason: minError ? "min-timeout-or-error" : "min-no-result"
         };
         if (min && min.result === "skip"){
             skipCount += 1;

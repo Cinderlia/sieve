@@ -6,8 +6,28 @@ import process from "process";
 import puppeteer from "puppeteer";
 import { RequestExplorer } from "./input_sifter2.js";
 
-const SOURCE_BASE = "http://127.0.0.1/";
-const TARGET_BASE = "http://127.0.0.1/";
+// S81: capture/replay base URLs are configurable instead of hard-coded to one host.
+let SOURCE_BASE = "http://127.0.0.1/";
+let TARGET_BASE = "http://127.0.0.1/";
+
+function configureBases(sourceBase, targetBase) {
+    if (sourceBase) {
+        SOURCE_BASE = ensureTrailingSlash(sourceBase);
+    }
+    if (targetBase) {
+        TARGET_BASE = ensureTrailingSlash(targetBase);
+    }
+}
+
+function rewriteHostForTarget(value) {
+    const src = (() => { try { return new URL(SOURCE_BASE).host; } catch (ex) { return ""; } })();
+    const dst = (() => { try { return new URL(TARGET_BASE).host; } catch (ex) { return ""; } })();
+    const text = String(value || "").trim();
+    if (src && dst && text.toLowerCase() === src.toLowerCase()) {
+        return dst;
+    }
+    return text;
+}
 
 
 function stripCdata(text) {
@@ -146,7 +166,7 @@ function parseRawHttpRequest(rawText, fallbackUrlText, baseSiteHref) {
         if (key === "referer" || key === "origin") {
             headers[key] = rewriteKnownBase(value);
         } else if (key === "host") {
-            headers[key] = String(value || "").replace(/^172\.28\.8\.69:8080$/i, "127.0.0.1");
+            headers[key] = rewriteHostForTarget(value);
         } else {
             headers[key] = value;
         }
@@ -664,7 +684,12 @@ async function buildRequestDataFromXmlDir(inputDir, headless = true) {
             }
             collectInputSet(inputSet, requestInfo);
             const requestKey = buildRequestKey(requestInfo);
-            storedRequests[requestKey] = makeStoredRequest(requestInfo, requestKey, index);
+            if (Object.prototype.hasOwnProperty.call(storedRequests, requestKey)) {
+                // S81: do not silently overwrite an earlier entry with the same key.
+                console.log(`[WC] XML replay duplicate request key, keeping first entry: ${requestKey}`);
+            } else {
+                storedRequests[requestKey] = makeStoredRequest(requestInfo, requestKey, Object.keys(storedRequests).length);
+            }
         }
     } finally {
         try {
@@ -687,6 +712,8 @@ function parseArgs(argv) {
     const args = {
         inputDir: "",
         headless: true,
+        sourceBase: process.env.XML_SOURCE_BASE || "",
+        targetBase: process.env.XML_TARGET_BASE || "",
     };
 
     for (let i = 0; i < argv.length; i++) {
@@ -695,13 +722,23 @@ function parseArgs(argv) {
             args.headless = false;
             continue;
         }
+        if (token === "--source-base") {
+            args.sourceBase = String(argv[i + 1] || "");
+            i += 1;
+            continue;
+        }
+        if (token === "--target-base") {
+            args.targetBase = String(argv[i + 1] || "");
+            i += 1;
+            continue;
+        }
         if (!args.inputDir) {
             args.inputDir = token;
         }
     }
 
     if (!args.inputDir) {
-        throw new Error("Usage: node xml_request_data_driver.js <input_dir> [--show-browser]");
+        throw new Error("Usage: node xml_request_data_driver.js <input_dir> [--show-browser] [--source-base <url>] [--target-base <url>]");
     }
 
     args.inputDir = path.resolve(args.inputDir);
@@ -711,6 +748,7 @@ function parseArgs(argv) {
 
 async function main(argv) {
     const args = parseArgs(argv);
+    configureBases(args.sourceBase, args.targetBase);
     const result = await buildRequestDataFromXmlDir(args.inputDir, args.headless);
     console.log(`[WC] XML files=${result.xmlCount} requests=${result.requestCount} inputs=${result.inputCount}`);
     console.log(`[WC] request_data written to ${result.outputFile}`);

@@ -241,6 +241,7 @@ async function explorationWorker(workernum, appData){
             let stopFn = path.join(BASE_APPDIR, "STOP_CRAWLER");
             if (fs.existsSync(stopFn)){
                 console.log("[WC] STOP_CRAWLER file detected, exiting");
+                try { appData.flushSave(); } catch (ex) {}
                 process.exit(97);
             }
         } catch(ex){
@@ -331,6 +332,14 @@ if (process.argv.length > 3) {
 
     //session_id = get_a_session();
     let appData = new AppData(true, BASE_APPDIR, BASE_SITE, headless);
+
+    // S76: flush the debounced request_data.json before the process is terminated.
+    const flushAndExit = () => {
+        try { appData.flushSave(); } catch (ex) {}
+        process.exit(0);
+    };
+    process.on("SIGTERM", flushAndExit);
+    process.on("SIGINT", flushAndExit);
 
 
     if (fs.existsSync(files_fn)){

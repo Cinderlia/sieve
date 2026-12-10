@@ -203,7 +203,16 @@ export class FoundRequest  {
         }
         var postArray = [];
         if (this.getContentType().indexOf("application/json") > -1){
-            let jdata = JSON.parse(this._postData)
+            let jdata;
+            try {
+                jdata = JSON.parse(this._postData);
+            } catch (e) {
+                console.log("[WC] FoundRequest.cleanPostDataRepeats: invalid JSON body kept as-is:", e.message);
+                return;
+            }
+            if (jdata === null || typeof jdata !== "object"){
+                return;
+            }
             for (const [key, value] of Object.entries(jdata)) {
                 postArray.push(`${key}=${value}`);
             }
@@ -236,9 +245,9 @@ export class FoundRequest  {
         let key = p;
         let value = "";
         if (p.indexOf("=") > -1){
-            let temparr = p.split("=");
-            key = temparr[0];
-            value = temparr[1];
+            const idx = p.indexOf("=");
+            key = p.slice(0, idx);
+            value = p.slice(idx + 1);
         }
         return {key:key, value:value};
     }

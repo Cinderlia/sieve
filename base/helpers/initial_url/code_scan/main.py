@@ -13,6 +13,16 @@ except Exception:
             from initial_url.datastructures.php_tree import PhpFileTree
         except Exception:
             from datastructures.php_tree import PhpFileTree
+try:
+    from ..text_utils import try_read_text
+except Exception:
+    try:
+        from helpers.initial_url.text_utils import try_read_text
+    except Exception:
+        try:
+            from initial_url.text_utils import try_read_text
+        except Exception:
+            from text_utils import try_read_text
 from .dedupe import dedupe_preserve_order
 from .url_build import build_url
 from .url_extract import build_query_string, extract_raw_php_urls, normalize_query
@@ -128,29 +138,6 @@ def iter_source_files(source_dir: Path) -> Iterable[Path]:
         dirnames[:] = [d for d in dirnames if d.lower() not in skip_dirnames]
         for fn in filenames:
             yield Path(dirpath) / fn
-
-
-def try_read_text(path: Path, max_file_bytes: int) -> Optional[str]:
-    try:
-        st = path.stat()
-        if st.st_size <= 0:
-            return None
-        if st.st_size > max_file_bytes:
-            return None
-        data = path.read_bytes()
-    except OSError:
-        return None
-
-    if b"\x00" in data:
-        return None
-
-    try:
-        return data.decode("utf-8", errors="ignore")
-    except Exception:
-        try:
-            return data.decode(errors="ignore")
-        except Exception:
-            return None
 
 
 if __name__ == "__main__":

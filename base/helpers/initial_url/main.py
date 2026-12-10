@@ -85,7 +85,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not isinstance(crawler_cfg, dict):
                     crawler_cfg = {}
                 crawler_cfg["timeout"] = args.timeout
-            _start_request_crawler(base_url, str(base_appdir), crawler_cfg)
+            if not _start_request_crawler(base_url, str(base_appdir), crawler_cfg):
+                print("[initial_url] warning: request_crawler failed; continuing with code-scan URLs only")
         return 0
 
     tree = build_php_tree(str(source_dir))
@@ -183,7 +184,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 crawler_cfg = {}
             crawler_cfg["timeout"] = args.timeout
 
-        _start_request_crawler(base_url, str(base_appdir), crawler_cfg)
+        if not _start_request_crawler(base_url, str(base_appdir), crawler_cfg):
+            print("[initial_url] warning: request_crawler failed; continuing with code-scan URLs only")
 
     return 0
 
@@ -256,7 +258,7 @@ def write_lines(path: Path, lines: List[str]) -> None:
             wf.write("\n")
 
 
-def _start_request_crawler(base_url: str, base_appdir: str, crawler_cfg: dict) -> None:
+def _start_request_crawler(base_url: str, base_appdir: str, crawler_cfg: dict) -> bool:
     try:
         node_bin = "node"
         if isinstance(crawler_cfg, dict) and crawler_cfg.get("node_bin"):
@@ -299,8 +301,10 @@ def _start_request_crawler(base_url: str, base_appdir: str, crawler_cfg: dict) -
             cmd.append("--no-headless")
 
         _run_foreground(cmd)
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        print(f"[initial_url] request_crawler failed: {e!r}")
+        return False
 
 
 def build_unselected_urls(tree, base_url: str) -> List[str]:

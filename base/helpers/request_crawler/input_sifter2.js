@@ -199,7 +199,13 @@ export class AppData{
         let extra_reqs_json_fn = path.join(this.base_appdir, "afl_request_data.json");
         if (fs.existsSync(extra_reqs_json_fn)){
             let jstrdata = fs.readFileSync(extra_reqs_json_fn);
-            let parsed = JSON.parse(jstrdata);
+            let parsed;
+            try {
+                parsed = JSON.parse(jstrdata);
+            } catch (e) {
+                console.log(`[WC] updateReqsFromExternal: invalid JSON in ${extra_reqs_json_fn}: ${e.message}; skipping`);
+                return;
+            }
             let temprf = parsed;
             if (parsed && typeof parsed === "object" && parsed.hasOwnProperty("requestsFound")){
                 temprf = parsed["requestsFound"];
@@ -228,7 +234,13 @@ export class AppData{
         if (fs.existsSync(json_fn)) {
             console.log(" ************************* LOADING INCOMING ******************************");
             let jstrdata = fs.readFileSync(json_fn);
-            let jdata = JSON.parse(jstrdata);
+            let jdata;
+            try {
+                jdata = JSON.parse(jstrdata);
+            } catch (e) {
+                console.log(`[WC] loadReqsFromJSON: invalid JSON in ${json_fn}: ${e.message}; starting empty`);
+                return false;
+            }
             if (jdata && typeof jdata === "object" && jdata.hasOwnProperty("_witcher_meta")){
                 this.meta = jdata["_witcher_meta"];
             }
@@ -592,7 +604,20 @@ export class AppData{
         return requestsAdded;
     }
     nextRequestId(){
-        return this.reqCount + this.seedCount + 1;
+        // S76: never reuse an id that is still present (deleting entries used to make
+        // reqCount+seedCount+1 collide with existing _id values).
+        let maxId = 0;
+        const consider = (store) => {
+            for (let key in store){
+                const id = store[key] && store[key]._id;
+                if (typeof id === "number" && id > maxId) {
+                    maxId = id;
+                }
+            }
+        };
+        consider(this.requestsFound);
+        consider(this.seedRequestsFound);
+        return maxId + 1;
     }
 
     //addRequest(urlstr, method, postData, headers, from="interceptedRequest", cookieData="") {
@@ -647,7 +672,9 @@ export class AppData{
             }
         });
         if (keycnt < 4){
-            if (value.search(/[Q2][Q2]+/) > -1){
+            // S76: only collapse a whole Q/2 placeholder value; real values such as
+            // price=100 must not be truncated to their first character.
+            if (value.length > 1 && /^[Q2]+$/.test(value) && value.search(/[Q2][Q2]+/) > -1){
                 value = value.substring(0,1);
             }
             if (this.inputSet.has(`${key}=`) && value.length > 0){
@@ -675,7 +702,8 @@ export class AppData{
     }
 
     hasRequests(){
-        return this.reqCount === 0;
+        // S76: true when the store actually holds requests (was inverted).
+        return this.reqCount > 0;
     }
     numRequestsFound(){
         return this.reqCount + this.seedCount;
@@ -803,6 +831,27 @@ export class AppData{
     }
 
     save() {
+        // S76: coalesce the per-request saves and write atomically (tmp + rename) so
+        // a concurrent reader never observes a half-written request_data.json.
+        if (this._saveTimer) {
+            clearTimeout(this._saveTimer);
+        }
+        this._saveTimer = setTimeout(() => {
+            this._saveTimer = null;
+            this._flushSave();
+        }, 120);
+    }
+
+    flushSave() {
+        // S76: synchronous flush, used before process exit.
+        if (this._saveTimer) {
+            clearTimeout(this._saveTimer);
+            this._saveTimer = null;
+        }
+        this._flushSave();
+    }
+
+    _flushSave() {
         //await exerciseTarget(page, new URL(key));
         for (let key in this.requestsFound) {
             let req = this.requestsFound[key];
@@ -825,7 +874,10 @@ export class AppData{
             meta.init = {};
         }
         let jdata = JSON.stringify({requestsFound: this.requestsFound, seedRequestsFound: this.seedRequestsFound, inputSet: Array.from(this.inputSet), _witcher_meta: meta});
-        fs.writeFileSync(path.join(this.base_appdir, "request_data.json"), jdata);
+        const target = path.join(this.base_appdir, "request_data.json");
+        const tmp = `${target}.tmp`;
+        fs.writeFileSync(tmp, jdata);
+        fs.renameSync(tmp, target);
     }
 }
 
@@ -1153,11 +1205,21 @@ export class RequestExplorer {
         }
         return requestsAdded;
     }
-    async searchForInputs(node){
+    async searchForInputs(node, pageUrl){
         let requestsAdded = 0;
         let requestInfo = {}; //{action:"", method:"", elems:{"attributename":"value"}
         let nodeaction = await this.getAttribute(node, "action");
+        nodeaction = String(nodeaction || "").trim();
+        // S77: strip a bare fragment/query marker ("#" / "?") so parameters are appended as a real query.
+        while (nodeaction.endsWith("#") || nodeaction.endsWith("?")){
+            nodeaction = nodeaction.slice(0, -1).trim();
+        }
+        // S77: an empty form action posts back to the current page, not the site root.
+        if (!nodeaction){
+            nodeaction = pageUrl || "";
+        }
         let method = await this.getAttribute(node, "method");
+        const isPostForm = String(method || "").toUpperCase() === "POST";
 
 
         const buttontags = await node.$$('button');
@@ -1193,15 +1255,10 @@ export class RequestExplorer {
             }
         }
         
-        // Prevent OOM from excessively long forms
+        // S77: long forms used to be cut at 5000 chars (dropping fields). Keep the
+        // full parameter set and only warn; permutation limits still bound the work.
         if (basedata.length > 5000) {
-            console.log(`[WC] Warning: Form base data is too long (${basedata.length} bytes). Truncating to prevent memory exhaustion and state explosion.`);
-            // Only take the first 5000 characters of form fields, making sure we don't break in the middle of a key
-            let truncated = basedata.substring(0, 5000);
-            let lastAmp = truncated.lastIndexOf('&');
-            if (lastAmp > 0) {
-                basedata = truncated.substring(0, lastAmp + 1);
-            }
+            console.log(`[WC] Warning: form base data is long (${basedata.length} bytes); keeping all fields.`);
         }
 
         let postdata = [basedata]
@@ -1234,7 +1291,17 @@ export class RequestExplorer {
         }
         
         for (let pd of postdata){
-            let formBasedRequest = FoundRequest.requestParamFactory(nodeaction, method, pd,{},"PageForms",this.appData.site_url.href);
+            let targetAction = nodeaction;
+            let targetPost = isPostForm ? pd : "";
+            if (!isPostForm){
+                // S77: GET forms carry their fields in the query string, not the body.
+                const queryParams = pd.replace(/&+$/, "");
+                if (queryParams){
+                    const sep = targetAction.includes("?") ? "&" : "?";
+                    targetAction = `${targetAction}${sep}${queryParams}`;
+                }
+            }
+            let formBasedRequest = FoundRequest.requestParamFactory(targetAction, method, targetPost,{},"PageForms",this.appData.site_url.href);
             //console.log("[WC] Considering the addition of ",typeof(formBasedRequest.urlstr()), formBasedRequest.urlstr(), formBasedRequest.postData());
             requestsAdded = this.addFormbasedRequest(formBasedRequest, requestsAdded);
         }
@@ -1284,7 +1351,7 @@ export class RequestExplorer {
                     let faction = await this.getAttribute(forms[i], "action", "");
                     let fmethod = await this.getAttribute(forms[i], "method", "GET");
                     console.log("[WC] second form ACTION=", faction, fmethod, " FROM url ", await page.url());
-                    requestsAdded += await this.searchForInputs(forms[i]);
+                    requestsAdded += await this.searchForInputs(forms[i], await page.url());
                 }
             }
 

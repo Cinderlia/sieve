@@ -2,6 +2,17 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+try:
+    from ..text_utils import try_read_text as _try_read_text
+except Exception:
+    try:
+        from helpers.initial_url.text_utils import try_read_text as _try_read_text
+    except Exception:
+        try:
+            from initial_url.text_utils import try_read_text as _try_read_text
+        except Exception:
+            from text_utils import try_read_text as _try_read_text
+
 
 _SUPERGLOBAL_RE = re.compile(r"\$_(?P<kind>GET|POST|REQUEST|COOKIE)\s*\[\s*(?P<keyexpr>[^\]\n\r]{1,120})\s*\]")
 _COOKIE_ALT_RE = re.compile(r"\$COOKIE\s*\[\s*(?P<keyexpr>[^\]\n\r]{1,120})\s*\]")
@@ -209,6 +220,7 @@ def _is_write_context(text: str, idx_after_bracket: int) -> bool:
 def _note_key_use(kind: str, key: str, seen_key_use: Dict[str, Set[str]]) -> None:
     if kind == "REQUEST":
         seen_key_use["GET"].add(key)
+        seen_key_use["POST"].add(key)
         return
     if kind in seen_key_use:
         seen_key_use[kind].add(key)
@@ -217,6 +229,7 @@ def _note_key_use(kind: str, key: str, seen_key_use: Dict[str, Set[str]]) -> Non
 def _ensure_key(kind: str, key: str, acc: Dict[str, Dict[str, Set[str]]]) -> None:
     if kind == "REQUEST":
         _ensure_key("GET", key, acc)
+        _ensure_key("POST", key, acc)
         return
     if kind not in acc:
         return
@@ -227,6 +240,7 @@ def _ensure_key(kind: str, key: str, acc: Dict[str, Dict[str, Set[str]]]) -> Non
 def _add_value(kind: str, key: str, value: str, acc: Dict[str, Dict[str, Set[str]]]) -> None:
     if kind == "REQUEST":
         _add_value("GET", key, value, acc)
+        _add_value("POST", key, value, acc)
         return
     if kind not in acc:
         return
@@ -242,24 +256,3 @@ def _fill_default_values(acc: Dict[str, Dict[str, Set[str]]], seen_key_use: Dict
                 acc[kind][key] = set()
             if not acc[kind][key]:
                 acc[kind][key].add("1")
-
-
-def _try_read_text(path: Path, max_file_bytes: int) -> Optional[str]:
-    try:
-        st = path.stat()
-        if st.st_size <= 0:
-            return None
-        if st.st_size > max_file_bytes:
-            return None
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if b"\x00" in data:
-        return None
-    try:
-        return data.decode("utf-8", errors="ignore")
-    except Exception:
-        try:
-            return data.decode(errors="ignore")
-        except Exception:
-            return None
