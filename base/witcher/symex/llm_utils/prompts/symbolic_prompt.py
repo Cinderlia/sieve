@@ -714,6 +714,7 @@ def generate_symbolic_execution_prompt(
     parent_of: Optional[Dict[int, int]] = None,
     children_of: Optional[Dict[int, List[int]]] = None,
     top_id_to_file: Optional[Dict[int, str]] = None,
+    sql_probe_block: Optional[str] = None,
 ) -> str:
     _append_prompt_stage_debug(base_inputs, "gsep_enter", input_seq=input_seq, result_set_type=type(result_set_or_path).__name__)
     map_result_set_to_source_lines = _import_prompt_utils()
@@ -1167,6 +1168,9 @@ def generate_symbolic_execution_prompt(
     _append_prompt_stage_debug(base_inputs, "gsep_context_items_ready", raw_context_count=len(context_items), dedup_context_count=len(contiguous_dedup_items))
     for item in contiguous_dedup_items:
         lines.append(f"{item['seq_s']} | {item['loc']} | {item['code_s']}")
+    if sql_probe_block:
+        lines.append("")
+        lines.append(str(sql_probe_block).rstrip())
     lines.append("")
     lines.append("Symbolic execution must be based solely on the provided code and if statements. Do not introduce any conditions, comparisons, or implicit assumptions that are not present in the code.")
     lines.append("General engineering priors (e.g., database NOT NULL, INSERT failure conditions, protocol specifications) may be used to infer which modifications are 'highly likely' to affect branch outcomes in real-world systems. However, do not assume specific schemas, field lengths, or hidden code.")

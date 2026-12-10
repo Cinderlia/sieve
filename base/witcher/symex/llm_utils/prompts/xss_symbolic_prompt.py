@@ -164,6 +164,7 @@ def generate_symbolic_execution_prompt(
     parent_of: Optional[Dict[int, int]] = None,
     children_of: Optional[Dict[int, List[int]]] = None,
     top_id_to_file: Optional[Dict[int, str]] = None,
+    sql_probe_block: Optional[str] = None,
 ) -> str:
     map_result_set_to_source_lines = _import_prompt_utils()
     trace_index_path2 = _resolve_existing_path(
@@ -442,6 +443,9 @@ def generate_symbolic_execution_prompt(
 
     for item in contiguous_dedup_items:
         lines.append(f"{item['seq_s']} | {item['loc']} | {item['code_s']}")
+    if sql_probe_block:
+        lines.append("")
+        lines.append(str(sql_probe_block).rstrip())
     lines.append("")
 
     lines.append("Symbolic execution must be based solely on the provided code and if statements. Do not introduce any conditions, comparisons, or implicit assumptions that are not present in the code.")

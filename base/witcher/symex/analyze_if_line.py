@@ -4622,6 +4622,13 @@ def _run_analyze_once(
             _append_stage_debug(run_dir, "prompt_builder_selected", seq=int(n), builder=getattr(prompt_builder, '__name__', 'unknown'))
             prompt_inputs = dict(prompt_base_inputs) if isinstance(prompt_base_inputs, dict) else {}
             prompt_inputs['__WITCHER_RUN_DIR__'] = run_dir
+            probe_block = ""
+            try:
+                probe_block = build_sql_probe_block(run_dir, rs2)
+                if probe_block:
+                    _append_stage_debug(run_dir, "prompt_sql_probe_ready", seq=int(n), probe_chars=len(probe_block))
+            except Exception as _probe_ex:
+                _append_stage_debug(run_dir, "prompt_sql_probe_failed", seq=int(n), error=str(_probe_ex))
             prompt_text = prompt_builder(
                 rs2,
                 input_seq=n,
@@ -4638,20 +4645,9 @@ def _run_analyze_once(
                 parent_of=ctx.get('parent_of') if isinstance(ctx.get('parent_of'), dict) else None,
                 children_of=ctx.get('children_of') if isinstance(ctx.get('children_of'), dict) else None,
                 top_id_to_file=ctx.get('top_id_to_file') if isinstance(ctx.get('top_id_to_file'), dict) else None,
+                sql_probe_block=probe_block or None,
             )
             _append_stage_debug(run_dir, "prompt_built", seq=int(n), prompt_len=len(prompt_text or ""))
-            try:
-                probe_block = build_sql_probe_block(run_dir, rs2)
-                if probe_block:
-                    prompt_text = (prompt_text or "").rstrip() + "\n\n" + probe_block + "\n"
-                    _append_stage_debug(
-                        run_dir,
-                        "prompt_sql_probe_injected",
-                        seq=int(n),
-                        probe_chars=len(probe_block),
-                    )
-            except Exception as _probe_ex:
-                _append_stage_debug(run_dir, "prompt_sql_probe_failed", seq=int(n), error=str(_probe_ex))
             if bool(opts.get('llm_mode')) and not test_mode:
                 heartbeat.update("symbolic_llm_running", status="running", llm_mode=True, test_mode=False)
                 _append_stage_debug(run_dir, "symbolic_llm_before_run", seq=int(n), retry_attempts=int(retry_cfg.get('llm_json_retry_attempts') or 3))

@@ -413,6 +413,7 @@ def generate_symbolic_execution_prompt(
     parent_of: Optional[Dict[int, int]] = None,
     children_of: Optional[Dict[int, List[int]]] = None,
     top_id_to_file: Optional[Dict[int, str]] = None,
+    sql_probe_block: Optional[str] = None,
 ) -> str:
     map_result_set_to_source_lines = _import_prompt_utils()
     trace_index_path2 = _resolve_existing_path(
@@ -691,6 +692,9 @@ def generate_symbolic_execution_prompt(
     for item in contiguous_dedup_items:
         lines.append(f"{item['seq_s']} | {item['loc']} | {item['code_s']}")
 
+    if sql_probe_block:
+        lines.append("")
+        lines.append(str(sql_probe_block).rstrip())
     lines.append("")
     lines.append("General engineering priors (e.g., database NOT NULL, INSERT failure conditions, protocol specifications) may be used to infer which modifications are 'highly likely' to affect sql statement outcomes in real-world systems. However, do not assume specific schemas, field lengths, or hidden code.")
     lines.append("If multiple approaches can achieve the inversion, output only one of them. If you are unsure whether a given approach is valid, you may output multiple approaches.")
