@@ -117,6 +117,15 @@ def _prop_base_prop(prop_id: int, nodes, children_of) -> Tuple[str, str]:
     return _strip_dollar(base), prop
 
 
+def _var_leaf_name(nid: int, nodes, children_of) -> str:
+    """Leaf name of a plain variable/parameter node (`$a` -> `a`)."""
+    ss = get_string_children(int(nid), children_of, nodes)
+    if ss:
+        return _strip_dollar(ss[0][1])
+    nx = nodes.get(int(nid)) or {}
+    return _strip_dollar(nx.get("code") or nx.get("name") or "")
+
+
 def scope_has_this_prop(loc_taints, ctx, *, prop: str) -> bool:
     if not prop:
         return False
@@ -135,10 +144,15 @@ def scope_has_this_prop(loc_taints, ctx, *, prop: str) -> bool:
         rec = recs[idx] or {}
         for nid in rec.get("node_ids") or []:
             nx = nodes.get(nid) or {}
-            if nx.get("type") != "AST_PROP":
+            ntype = nx.get("type")
+            if ntype == "AST_PROP":
+                b, p = _prop_base_prop(int(nid), nodes, children_of)
+                if b == "this" and p == prop:
+                    return True
                 continue
-            b, p = _prop_base_prop(int(nid), nodes, children_of)
-            if b == "this" and p == prop:
+            # S91 (simplified): inside an expanded callee, a same-named local
+            # variable (`$prop = $this->prop`) carries the property value too.
+            if ntype in ("AST_VAR", "AST_PARAM") and _var_leaf_name(int(nid), nodes, children_of) == prop:
                 return True
     return False
 
