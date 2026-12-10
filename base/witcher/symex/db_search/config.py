@@ -22,7 +22,7 @@ class DBSearchRuntimeConfig:
     candidate_round_limit: int = 10
     finalize_round_limit: int = 5
     candidate_schema_fallback_limit: int = 1
-    max_seconds: float = 180.0
+    max_seconds: float = 300.0
 
 
 def load_db_search_runtime_config(config_path: Optional[str] = None) -> DBSearchRuntimeConfig:
@@ -34,9 +34,9 @@ def load_db_search_runtime_config(config_path: Optional[str] = None) -> DBSearch
     if not isinstance(sec, dict):
         sec = {}
     try:
-        max_seconds = float(sec.get("max_seconds", 180.0))
+        max_seconds = float(sec.get("max_seconds", 300.0))
     except Exception:
-        max_seconds = 180.0
+        max_seconds = 300.0
     return DBSearchRuntimeConfig(
         app_config=app_cfg,
         db_config=db_cfg,

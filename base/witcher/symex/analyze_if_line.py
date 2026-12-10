@@ -3346,7 +3346,85 @@ def extract_if_elements_fast(arg, seq, nodes, children_of, trace_index_records, 
     return {'arg': arg, 'path': path, 'line': line, 'targets': targets, 'result': result}
 
 
-def extract_sql_elements_fast(arg, seq, nodes, children_of, trace_index_records, seq_to_index, parent_of=None):
+_SQL_AST_FALLBACK_CACHE = {'key': None, 'index': None}
+
+
+def _sql_fallback_path_match(a, b):
+    a = str(a or '').strip().lower().lstrip('/')
+    b = str(b or '').strip().lower().lstrip('/')
+    if not a or not b:
+        return False
+    return a == b or a.endswith('/' + b) or b.endswith('/' + a)
+
+
+def _sql_fallback_node_file(nid, nodes, parent_of, top_id_to_file, memo):
+    """Resolve the file path owning `nid` through parent/funcid links (memoized)."""
+    cur = int(nid)
+    seen = set()
+    for _ in range(64):
+        if cur in memo:
+            return memo[cur]
+        if cur in seen:
+            break
+        seen.add(cur)
+        if cur in (top_id_to_file or {}):
+            fp = top_id_to_file[cur]
+            for x in seen:
+                memo[x] = fp
+            return fp
+        nxt = parent_of.get(cur) if isinstance(parent_of, dict) else None
+        if nxt is None:
+            nxt = (nodes.get(cur) or {}).get('funcid')
+        if not nxt:
+            break
+        cur = int(nxt)
+    for x in seen:
+        memo[x] = ''
+    return ''
+
+
+def _sql_ast_call_index(nodes, children_of, parent_of, top_id_to_file, is_sql_node):
+    """Build `{file: [(lineno, node_id, info)]}` for SQL call nodes (per process cache)."""
+    key = (id(nodes), id(parent_of))
+    if _SQL_AST_FALLBACK_CACHE.get('key') == key:
+        return _SQL_AST_FALLBACK_CACHE.get('index') or {}
+    index = {}
+    memo = {}
+    for nid, nd in (nodes or {}).items():
+        if (nd.get('type') or '').strip() not in ('AST_CALL', 'AST_STATIC_CALL', 'AST_METHOD_CALL'):
+            continue
+        try:
+            ok, info = is_sql_node(int(nid), nodes, children_of)
+        except Exception:
+            continue
+        if not ok:
+            continue
+        fp = _sql_fallback_node_file(int(nid), nodes, parent_of, top_id_to_file, memo)
+        ln = nd.get('lineno')
+        if not fp or ln is None:
+            continue
+        index.setdefault(fp, []).append((int(ln), int(nid), info))
+    _SQL_AST_FALLBACK_CACHE['key'] = key
+    _SQL_AST_FALLBACK_CACHE['index'] = index
+    return index
+
+
+def _dedupe_sql_hits(hits):
+    out = []
+    seen = set()
+    for h in hits or []:
+        try:
+            nid = int(h.get('id'))
+        except Exception:
+            continue
+        if nid in seen:
+            continue
+        seen.add(nid)
+        out.append(h)
+    return out
+
+
+def extract_sql_elements_fast(arg, seq, nodes, children_of, trace_index_records, seq_to_index, parent_of=None, top_id_to_file=None):
     pth, ln_s = arg.rsplit(':', 1)
     line = int(ln_s)
     path = norm_trace_path(pth)
@@ -3355,19 +3433,69 @@ def extract_sql_elements_fast(arg, seq, nodes, children_of, trace_index_records,
     idx = seq_to_index.get(seq)
     if idx is not None and 0 <= idx < len(trace_index_records):
         rec = trace_index_records[idx]
+        # Never trust a record whose location disagrees with the taint loc: the
+        # seq index may be stale or path-normalization may differ.
+        if isinstance(rec, dict) and not (_sql_fallback_path_match(rec.get('path'), path) and rec.get('line') == line):
+            rec = None
     if rec is None:
         for r in trace_index_records:
-            if r.get('path') != path or r.get('line') != line:
+            if not _sql_fallback_path_match(r.get('path'), path) or r.get('line') != line:
                 continue
             if seq in (r.get('seqs') or []):
                 rec = r
                 break
 
     try:
-        from branch_selector.sql.sql_query_detector import find_sql_query_calls_in_record
+        from branch_selector.sql.sql_query_detector import find_sql_query_calls_in_record, _is_sql_call_node
     except Exception:
         find_sql_query_calls_in_record = None
-    hits = find_sql_query_calls_in_record(rec, nodes, children_of) if find_sql_query_calls_in_record else []
+        _is_sql_call_node = None
+
+    def _hits_from(recs):
+        out = []
+        if not find_sql_query_calls_in_record:
+            return out
+        for r in recs or []:
+            if not isinstance(r, dict):
+                continue
+            try:
+                out.extend(find_sql_query_calls_in_record(r, nodes, children_of) or [])
+            except Exception:
+                continue
+        return out
+
+    # Fallback ladder: the trace record for the taint seq may not carry the SQL
+    # call node (multi-line statements, merged records, off-by-one line mapping).
+    hits = _dedupe_sql_hits(_hits_from([rec] if isinstance(rec, dict) else []))
+    matched_by = 'record' if hits else ''
+    if not hits:
+        same_loc = [r for r in (trace_index_records or []) if isinstance(r, dict) and r.get('line') == line and _sql_fallback_path_match(r.get('path'), path)]
+        hits = _dedupe_sql_hits(_hits_from(same_loc))
+        if hits:
+            matched_by = 'same_loc'
+    if not hits:
+        near = [r for r in (trace_index_records or []) if isinstance(r, dict) and _sql_fallback_path_match(r.get('path'), path) and isinstance(r.get('line'), int) and abs(int(r['line']) - line) <= 2]
+        hits = _dedupe_sql_hits(_hits_from(near))
+        if hits:
+            matched_by = 'near_same_file_line'
+    if not hits and _is_sql_call_node is not None:
+        try:
+            index = _sql_ast_call_index(nodes, children_of, parent_of, top_id_to_file, _is_sql_call_node)
+        except Exception:
+            index = {}
+        cand = []
+        for fp, rows in (index or {}).items():
+            if not _sql_fallback_path_match(fp, path):
+                continue
+            for ln, nid, info in rows:
+                if abs(int(ln) - line) <= 2:
+                    cand.append((abs(int(ln) - line), int(ln), int(nid), info))
+        cand.sort(key=lambda x: (x[0], x[1], x[2]))
+        for _, _, _, info in cand:
+            hits.append(info)
+        hits = _dedupe_sql_hits(hits)
+        if hits:
+            matched_by = 'ast_same_file_line'
     targets = []
     for h in hits or []:
         try:
@@ -3590,7 +3718,7 @@ def extract_sql_elements_fast(arg, seq, nodes, children_of, trace_index_records,
         for x in desc:
             handle_extracted_node(int(x))
 
-    return {'arg': arg, 'path': path, 'line': line, 'targets': targets, 'result': result}
+    return {'arg': arg, 'path': path, 'line': line, 'targets': targets, 'result': result, 'matched_by': matched_by}
 
 
 def extract_xss_elements_fast(arg, seq, nodes, children_of, trace_index_records, seq_to_index, parent_of=None):
@@ -4258,26 +4386,52 @@ def _run_analyze_once(
     sql_mode = bool(opts.get('sql_mode'))
     xss_mode = bool(opts.get('xss_mode'))
     cmd_mode = bool(opts.get('cmd_mode'))
+    _MISS_ERR = {
+        'sql': 'sql_call_not_found_for_trace_line',
+        'xss': 'xss_output_not_found_for_trace_line',
+        'cmd': 'cmd_call_not_found_for_trace_line',
+        'if': 'if_elem_not_found_for_trace_line',
+    }
+    requested_mode = 'if'
     if sql_mode:
-        st = extract_sql_elements_fast(arg, n, nodes, children_of, trace_index_records, seq_to_index, parent_of)
+        requested_mode = 'sql'
+        st = extract_sql_elements_fast(arg, n, nodes, children_of, trace_index_records, seq_to_index, parent_of, top_id_to_file)
         st['mode'] = 'sql'
+        matched_by = str(st.get('matched_by') or '')
         if not (st.get('targets') or []):
-            return finish({'error': 'sql_call_not_found_for_trace_line'})
+            logger.warning('sql_call_not_found', seq=int(n), loc=str(arg), matched_by=matched_by)
+        elif matched_by and matched_by != 'record':
+            logger.info('sql_call_matched_by_fallback', seq=int(n), loc=str(arg), matched_by=matched_by)
     elif xss_mode:
+        requested_mode = 'xss'
         st = extract_xss_elements_fast(arg, n, nodes, children_of, trace_index_records, seq_to_index, parent_of)
         st['mode'] = 'xss'
-        if not (st.get('targets') or []):
-            return finish({'error': 'xss_output_not_found_for_trace_line'})
     elif cmd_mode:
+        requested_mode = 'cmd'
         st = extract_cmd_elements_fast(arg, n, nodes, children_of, trace_index_records, seq_to_index, parent_of)
         st['mode'] = 'cmd'
-        if not (st.get('targets') or []):
-            return finish({'error': 'cmd_call_not_found_for_trace_line'})
     else:
         st = extract_if_elements_fast(arg, n, nodes, children_of, trace_index_records, seq_to_index, parent_of, top_id_to_file)
         st['mode'] = 'if'
+    if not (st.get('targets') or []):
+        # S62: a missing sql/xss/cmd target must not abort the whole seq.
+        # Degrade to the generic if-statement slice and mark the fallback.
+        if requested_mode != 'if':
+            fallback = extract_if_elements_fast(arg, n, nodes, children_of, trace_index_records, seq_to_index, parent_of, top_id_to_file)
+            if fallback.get('targets'):
+                logger.warning(
+                    'taint_elem_not_found_degraded_to_if',
+                    seq=int(n),
+                    loc=str(arg),
+                    requested=requested_mode,
+                    degraded_to='if',
+                    targets=len(fallback.get('targets') or []),
+                )
+                st = fallback
+                st['mode'] = 'if'
+                st['degraded_from'] = requested_mode
         if not (st.get('targets') or []):
-            return finish({'error': 'if_elem_not_found_for_trace_line'})
+            return finish({'error': _MISS_ERR.get(requested_mode, 'if_elem_not_found_for_trace_line'), 'requested_mode': requested_mode})
 
     heartbeat.update(
         "targets_extracted",
@@ -4425,6 +4579,9 @@ def _run_analyze_once(
         'initial_taints': initial,
         'result_set': rs2,
     }
+    if st.get('degraded_from'):
+        out['degraded_from'] = str(st.get('degraded_from'))
+        out['mode'] = str(st.get('mode') or '')
     if llm_enabled:
         out['symbolic_prompt_seqs'] = sorted(int(x) for x in (ctx.get('symbolic_prompt_seqs') or []))
     _write_slice_debug_status(
