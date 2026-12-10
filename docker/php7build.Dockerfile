@@ -71,3 +71,6 @@ RUN git clone https://github.com/nikic/php-ast.git /php-ast && \
     ./configure && \
     make && \
     make install
+# Build the sqlquery SQL probe extension (source: base/php-sqlquery)
+COPY sqlquery /sqlquery
+RUN cd /sqlquery && phpize && ./configure && make && make install

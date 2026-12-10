@@ -238,6 +238,17 @@ def write_command_files(
         wf.write('SEED_FILE="$1"\n')
         wf.write('if [ -f "$SCRIPT_DIR/trace_env_exports.sh" ]; then source "$SCRIPT_DIR/trace_env_exports.sh"; fi\n')
         wf.write("export OPCODE_TRACE=trace.log\n")
+        # SQL probe capture: the sqlquery extension dumps every SQL executed by this
+        # request into <runtime>/sql_probe/<probe_id>/; analysis seqs reuse the dump.
+        wf.write('PROBE_BASE="$SCRIPT_DIR/../sql_probe"\n')
+        wf.write("PROBE_ID=\"wcp$(printf '%09x' $$)\"\n")
+        wf.write('export TIA_PROBE_BASE="$PROBE_BASE"\n')
+        wf.write('export HTTP_X_TIA_PROBE="$PROBE_ID"\n')
+        wf.write('mkdir -p "$PROBE_BASE/$PROBE_ID"\n')
+        wf.write('printf \'%s\' \'{"all": true}\' > "$PROBE_BASE/$PROBE_ID/spec.json"\n')
+        wf.write('mkdir -p "/tmp/tia-probes/$PROBE_ID" 2>/dev/null || true\n')
+        wf.write('printf \'%s\' \'{"all": true}\' > "/tmp/tia-probes/$PROBE_ID/spec.json" 2>/dev/null || true\n')
+        wf.write('echo "$PROBE_ID" > "$PWD/probe_id.txt" 2>/dev/null || true\n')
         for key in wanted:
             wf.write(_shell_export(key, env.get(key, "")))
         wf.write('if [ -f "$PWD/trace_env_overrides.sh" ]; then source "$PWD/trace_env_overrides.sh"; fi\n')

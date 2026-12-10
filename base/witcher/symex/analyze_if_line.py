@@ -46,6 +46,7 @@ from llm_utils.prompts.cmd_symbolic_prompt import generate_symbolic_execution_pr
 from llm_utils.prompts.prompt_utils import map_result_set_to_source_lines, _DEFAULT_LLM_TAINT_TEMPLATE_TAIL
 from llm_utils.solution_markers import DELETE_KEY_SENTINEL, is_delete_sentinel
 from llm_utils.session_validator import validate_and_fix_php_session_text
+from llm_utils.sql_probe_prompt import build_sql_probe_block
 from llm_utils.symbolic_runner import (
     build_symbolic_response_example,
     load_symbolic_solution_defaults,
@@ -4639,6 +4640,18 @@ def _run_analyze_once(
                 top_id_to_file=ctx.get('top_id_to_file') if isinstance(ctx.get('top_id_to_file'), dict) else None,
             )
             _append_stage_debug(run_dir, "prompt_built", seq=int(n), prompt_len=len(prompt_text or ""))
+            try:
+                probe_block = build_sql_probe_block(run_dir, rs2)
+                if probe_block:
+                    prompt_text = (prompt_text or "").rstrip() + "\n\n" + probe_block + "\n"
+                    _append_stage_debug(
+                        run_dir,
+                        "prompt_sql_probe_injected",
+                        seq=int(n),
+                        probe_chars=len(probe_block),
+                    )
+            except Exception as _probe_ex:
+                _append_stage_debug(run_dir, "prompt_sql_probe_failed", seq=int(n), error=str(_probe_ex))
             if bool(opts.get('llm_mode')) and not test_mode:
                 heartbeat.update("symbolic_llm_running", status="running", llm_mode=True, test_mode=False)
                 _append_stage_debug(run_dir, "symbolic_llm_before_run", seq=int(n), retry_attempts=int(retry_cfg.get('llm_json_retry_attempts') or 3))

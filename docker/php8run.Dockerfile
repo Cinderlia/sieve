@@ -70,8 +70,8 @@ RUN sed -i 's/Indexes//g' /etc/apache2/apache2.conf && \
 # add index
 COPY config/000-default.conf /etc/apache2/sites-available/
 
-RUN printf '\nzend_extension=/usr/local/lib/php/extensions/no-debug-non-zts-20240924/xdebug.so\nxdebug.mode=coverage\nauto_prepend_file=/enable_cc.php\nextension=opcode_tracer.so\nextension=ast.so\n\n' >> $(php -i |egrep "Loaded Configuration File.*php.ini"|cut -d ">" -f2|cut -d " " -f2)
-RUN for fn in $(find /etc/php/ . -name 'php.ini'); do printf '\nzend_extension=/usr/local/lib/php/extensions/no-debug-non-zts-20240924/xdebug.so\nxdebug.mode=coverage\nauto_prepend_file=/enable_cc.php\nextension=opcode_tracer.so\nextension=ast.so\n\n' >> $fn; done
+RUN printf '\nzend_extension=/usr/local/lib/php/extensions/no-debug-non-zts-20240924/xdebug.so\nxdebug.mode=coverage\nauto_prepend_file=/enable_cc.php\nextension=opcode_tracer.so\nextension=ast.so\nextension=sqlquery.so\n\n' >> $(php -i |egrep "Loaded Configuration File.*php.ini"|cut -d ">" -f2|cut -d " " -f2)
+RUN for fn in $(find /etc/php/ . -name 'php.ini'); do printf '\nzend_extension=/usr/local/lib/php/extensions/no-debug-non-zts-20240924/xdebug.so\nxdebug.mode=coverage\nauto_prepend_file=/enable_cc.php\nextension=opcode_tracer.so\nextension=ast.so\nextension=sqlquery.so\n\n' >> $fn; done
 
 #RUN echo alias p='python -m witcher --affinity $(( $(ifconfig |egrep -oh "inet 172[\.0-9]+"|cut -d "." -f4) * 2 ))' >> /home/sv/.bashrc
 COPY config/py_aff.alias /root/py_aff.alias
@@ -87,6 +87,7 @@ CMD /usr/bin/supervisord -c /etc/supervisord.conf
 
 COPY --from=sieve/php8build /usr/local/lib/php/extensions/no-debug-non-zts-20240924/ast.so /usr/local/lib/php/extensions/no-debug-non-zts-20240924/
 COPY --from=sieve/php8build /usr/local/lib/php/extensions/*/ast.so /usr/local/lib/php/extensions/
+COPY --from=sieve/php8build /usr/local/lib/php/extensions/no-debug-non-zts-20240924/sqlquery.so /usr/local/lib/php/extensions/no-debug-non-zts-20240924/sqlquery.so
 
 RUN git clone https://github.com/Cinderlia/phpjoern.git /phpjoern
 COPY --from=sieve/basebuild /joern /joern
