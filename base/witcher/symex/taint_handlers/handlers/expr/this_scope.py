@@ -126,6 +126,26 @@ def _var_leaf_name(nid: int, nodes, children_of) -> str:
     return _strip_dollar(nx.get("code") or nx.get("name") or "")
 
 
+def _dim_base_name(nid: int, nodes, children_of, depth: int = 0) -> str:
+    """Base variable name of an array access (`$a['x']` / `$this->a['x']`)."""
+    if depth > 8:
+        return ""
+    kids = list(children_of.get(int(nid), []) or [])
+    kids.sort(key=lambda x: (nodes.get(x) or {}).get("childnum")
+              if (nodes.get(x) or {}).get("childnum") is not None else 10 ** 9)
+    for c in kids:
+        nx = nodes.get(c) or {}
+        t = nx.get("type")
+        if t == "AST_VAR":
+            return _var_leaf_name(c, nodes, children_of)
+        if t == "AST_DIM":
+            return _dim_base_name(c, nodes, children_of, depth + 1)
+        if t == "AST_PROP":
+            b, p = _prop_base_prop(int(c), nodes, children_of)
+            return p or b
+    return ""
+
+
 def scope_has_this_prop(loc_taints, ctx, *, prop: str) -> bool:
     if not prop:
         return False
@@ -153,6 +173,8 @@ def scope_has_this_prop(loc_taints, ctx, *, prop: str) -> bool:
             # S91 (simplified): inside an expanded callee, a same-named local
             # variable (`$prop = $this->prop`) carries the property value too.
             if ntype in ("AST_VAR", "AST_PARAM") and _var_leaf_name(int(nid), nodes, children_of) == prop:
+                return True
+            if ntype == "AST_DIM" and _dim_base_name(int(nid), nodes, children_of) == prop:
                 return True
     return False
 
