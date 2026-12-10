@@ -9,6 +9,7 @@ This module contains shared logic for call-like nodes:
 
 import os
 import re
+import sys
 from typing import Dict, List, Set, Tuple
 from common.app_config import load_app_config
 from utils.extractors.if_extract import norm_trace_path, resolve_top_id
@@ -694,7 +695,8 @@ def _compute_call_execution_scope_range(*, call_seq: int, recs: List[dict], seq_
         'stop_by': 'call_loc_reappears',
     }
 
-def _collect_func_body_scope_rows(*, def_id: int, start_seq: int, end_seq: int, ctx: dict):
+def _collect_func_body_scope_rows(*, def_id: int, start_seq: int, end_seq: int, ctx: dict,
+                                  include_rec_indices=None):
     nodes = ctx.get('nodes') or {}
     recs = ctx.get('trace_index_records') or []
     seq_to_idx = ctx.get('trace_seq_to_index') or {}
@@ -720,24 +722,37 @@ def _collect_func_body_scope_rows(*, def_id: int, start_seq: int, end_seq: int, 
             def_file = pr[0]
     except Exception:
         def_file = None
+    # S90: min/max source line per funcid is a pure function of the node table;
+    # cache it per run instead of rescanning every node for every call.
+    line_ranges = ctx.get('_funcid_line_ranges') if isinstance(ctx, dict) else None
+    if not isinstance(line_ranges, dict):
+        line_ranges = {}
+        for nid_i, nx in nodes.items():
+            fid = (nx or {}).get('funcid')
+            ln = (nx or {}).get('lineno')
+            if fid is None or ln is None:
+                continue
+            try:
+                fid_i = int(fid)
+                ln_i = int(ln)
+            except Exception:
+                continue
+            rng = line_ranges.get(fid_i)
+            if rng is None:
+                line_ranges[fid_i] = [ln_i, ln_i]
+            else:
+                if ln_i < rng[0]:
+                    rng[0] = ln_i
+                if ln_i > rng[1]:
+                    rng[1] = ln_i
+        ctx['_funcid_line_ranges'] = line_ranges
     min_line = None
     max_line = None
-    for nid_i, nx in nodes.items():
-        if (nx or {}).get('funcid') != def_id_i:
-            continue
-        ln = (nx or {}).get('lineno')
-        if ln is None:
-            continue
-        try:
-            ln_i = int(ln)
-        except Exception:
-            continue
-        if min_line is None or ln_i < int(min_line):
-            min_line = int(ln_i)
-        if max_line is None or ln_i > int(max_line):
-            max_line = int(ln_i)
+    rng = line_ranges.get(def_id_i)
+    if rng:
+        min_line, max_line = int(rng[0]), int(rng[1])
 
-    for rec in recs:
+    for rec_idx, rec in enumerate(recs):
         seqs = rec.get('seqs') or []
         if not seqs:
             continue
@@ -784,6 +799,18 @@ def _collect_func_body_scope_rows(*, def_id: int, start_seq: int, end_seq: int, 
             cur = node_min_seq.get(nid_i)
             if cur is None or int(overlap_min) < int(cur):
                 node_min_seq[nid_i] = int(overlap_min)
+        if not attached and include_rec_indices and int(rec_idx) in include_rec_indices:
+            # S84: statements compiled into an included file keep that file's
+            # toplevel funcid; they still execute inside the callee call.
+            for nid in rec.get('node_ids') or []:
+                try:
+                    nid_i = int(nid)
+                except Exception:
+                    continue
+                cur = node_min_seq.get(nid_i)
+                if cur is None or int(overlap_min) < int(cur):
+                    node_min_seq[nid_i] = int(overlap_min)
+            attached = True
         if attached:
             continue
         if def_file is None or min_line is None or max_line is None:
@@ -840,6 +867,55 @@ def _collect_func_body_scope_rows(*, def_id: int, start_seq: int, end_seq: int, 
     rows2.sort(key=lambda r: int(r.get('seq') or 0))
     return rows2, min_def_seq
 
+def _include_expanded_record_indices(*, frames, frames_of, ctx, callee_frame):
+    """S84: records reached from the callee body only across include frames.
+
+    A record compiled into a file that the callee ``include``s carries the
+    included file's toplevel funcid, not the callee's.  Filtering the callee
+    body by ``funcid == def_id`` therefore dropped those statements even though
+    they execute inside the callee call.  Return the record indices that belong
+    to such include expansions (frames between the record and the callee frame
+    are all include frames); records inside nested *call* frames are excluded.
+    """
+    if not isinstance(frames, dict) or not isinstance(callee_frame, dict):
+        return set()
+    try:
+        from ..expr import ast_var
+        callee_id = int(callee_frame.get('id'))
+        kinds = ast_var._frame_kind_map(frames, ctx)
+    except Exception:
+        return set()
+    out = set()
+    for i, fid in enumerate(frames_of or []):
+        if fid is None:
+            continue
+        cur = fid
+        guard = 0
+        ok = False
+        while cur is not None and guard < 256:
+            guard += 1
+            try:
+                cur_i = int(cur)
+            except Exception:
+                break
+            if cur_i == callee_id:
+                ok = True
+                break
+            try:
+                kind = kinds.get(cur_i)
+            except Exception:
+                kind = None
+            if kind == 'call':
+                break
+            try:
+                cur = ast_var._frame_obj(frames, cur_i).get('parent')
+            except Exception:
+                break
+        if ok:
+            out.add(int(i))
+    return out
+
+
 def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
     if call_id is None or call_seq is None or not isinstance(ctx, dict):
         return None
@@ -887,11 +963,27 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
     except Exception:
         return None
 
+    include_rec_indices = None
+    callee_frame_inc = scope_range.get('callee_frame')
+    if scope_range.get('stop_by') == 'frame_call' and isinstance(callee_frame_inc, dict):
+        try:
+            from ..expr import ast_var
+            frames_inc = ast_var._ctx_trace_frames(ctx)
+            if frames_inc:
+                _min_seqs_inc, frames_of_inc = ast_var._rec_frame_index(frames_inc, recs, ctx)
+                include_rec_indices = _include_expanded_record_indices(
+                    frames=frames_inc, frames_of=frames_of_inc, ctx=ctx,
+                    callee_frame=callee_frame_inc,
+                )
+        except Exception:
+            include_rec_indices = None
+
     rows, def_seq = _collect_func_body_scope_rows(
         def_id=def_id_i,
         start_seq=int(scope_range.get('start_seq')),
         end_seq=int(scope_range.get('end_seq')),
         ctx=ctx,
+        include_rec_indices=include_rec_indices,
     )
     if def_seq is None:
         def_seq = int(scope_range.get('start_seq'))
@@ -964,6 +1056,15 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
                     call_meta['post_call_records'] = int(post_n)
                 rows.sort(key=lambda r: (int(r.get('seq') or 0), int(r.get('line') or 0)))
         except Exception:
+            # S89: a broken caller-side slice must be visible; otherwise the
+            # callee body silently ships without its argument origin.
+            try:
+                lg = ctx.get('logger')
+                if lg is not None:
+                    lg.warning('scope_caller_side_failed', call_seq=int(call_seq_i),
+                               error=repr(sys.exc_info()[1]))
+            except Exception:
+                pass
             call_meta = None
             call_layers = 0
 

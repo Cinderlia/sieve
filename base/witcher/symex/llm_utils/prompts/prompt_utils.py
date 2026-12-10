@@ -29,6 +29,44 @@ _SYMEX_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__
 SLICE_TOKEN_LIMIT = 131072
 _CHARS_PER_TOKEN = 4
 
+# S90: prompt assembly read the same source file once per loc; cache the parsed
+# line list keyed by (path, mtime, size) and evict wholesale when it grows.
+_SOURCE_LINES_CACHE: Dict[Tuple[str, int, int], List[str]] = {}
+_SOURCE_LINES_CACHE_MAX = 64
+
+
+def _source_lines_cached(path: str) -> Optional[List[str]]:
+    try:
+        st = os.stat(path)
+        key = (path, int(st.st_mtime), int(st.st_size))
+    except Exception:
+        return None
+    got = _SOURCE_LINES_CACHE.get(key)
+    if got is not None:
+        return got
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            lines = f.readlines()
+    except Exception:
+        return None
+    if len(_SOURCE_LINES_CACHE) >= _SOURCE_LINES_CACHE_MAX:
+        _SOURCE_LINES_CACHE.clear()
+    _SOURCE_LINES_CACHE[key] = lines
+    return lines
+
+
+def _source_line_cached(path: str, lineno) -> str:
+    lines = _source_lines_cached(path)
+    if not lines:
+        return ''
+    try:
+        i = int(lineno)
+    except Exception:
+        return ''
+    if i < 1 or i > len(lines):
+        return ''
+    return (lines[i - 1] or '').strip()
+
 
 def _cap_slice_lines(lines, *, limit_tokens=SLICE_TOKEN_LIMIT):
     """Truncate a rendered slice so its estimated size stays under the cap."""
@@ -945,15 +983,7 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
         if seq is None:
             continue
         fs = resolve_source_path(scope_root, p, windows_root=windows_root)
-        code = ''
-        try:
-            with open(fs, 'r', encoding='utf-8', errors='replace') as f:
-                for i, line in enumerate(f, start=1):
-                    if i == int(ln):
-                        code = line.strip()
-                        break
-        except Exception:
-            code = ''
+        code = _source_line_cached(fs, ln)
         if not code:
             continue
         if loc_key in starts:
@@ -998,15 +1028,7 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
         if seq is None:
             continue
         fs = resolve_source_path(scope_root, p, windows_root=windows_root)
-        code = ''
-        try:
-            with open(fs, 'r', encoding='utf-8', errors='replace') as f:
-                for i, line in enumerate(f, start=1):
-                    if i == int(ln):
-                        code = line.strip()
-                        break
-        except Exception:
-            code = ''
+        code = _source_line_cached(fs, ln)
         if not code:
             continue
         if loc_key in starts:

@@ -16,9 +16,6 @@ from utils.cpg_utils.graph_mapping import (
     read_calls_edges_union,
 )
 
-_LAST_TRACE_CTX = None
-
-
 def _trace_log_path_from_ctx(ctx):
     """Derive `<run>/input/trace.log` from the trace index path in ``ctx``."""
     if not isinstance(ctx, dict):
@@ -490,6 +487,14 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
             break
         a_begin = int(a_span[0])
         a_kind = frame_kinds.get(cur) or ''
+        if a_kind == 'include':
+            # S86: the includer's scope starts after the include expression.
+            try:
+                cs = int(anc.get('content_start_seq') or 0)
+                if cs > a_begin:
+                    a_begin = cs
+            except Exception:
+                pass
         if anc.get('is_root'):
             # Request-level statements executed before the call expression.
             # When the call is buried inside included files, only the include
@@ -557,24 +562,42 @@ def _collect_call_caller_recs(*, frames, frame, frame_kinds, frames_of, min_seqs
             continue
         break
     # By-ref parameters: the caller keeps using the variable after the call
-    # returns, so the caller statements that follow belong to the slice.
+    # returns, so the caller statements that follow belong to the slice.  S85:
+    # propagate the same rule outward through call layers, because a by-ref
+    # argument that is itself threaded through several calls keeps the value
+    # live in every enclosing caller frame.
     if meta.get('by_ref'):
-        end_seq = int(frame.get('end_seq') or 0)
-        parent_id = frame.get('parent')
-        for i in range(len(recs)):
-            ms = min_seqs[i]
-            if ms is None or ms <= end_seq:
-                continue
-            if not _frame_within_chain(frames, frames_of[i], parent_id):
-                continue
-            if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, parent_id):
-                continue
-            if _is_bootstrap_path(recs[i].get('path')):
-                continue
-            if id(recs[i]) in seen:
-                continue
-            scope_recs.append(recs[i])
-            seen.add(id(recs[i]))
+        child_end = int(frame.get('end_seq') or 0)
+        fid = frame.get('parent')
+        layer = 0
+        while fid is not None and layer < _S50_MAX_CALL_LAYERS:
+            anc = _frame_obj(frames, fid)
+            if not anc:
+                break
+            anc_span = frame_span(frames, fid)
+            if not anc_span:
+                break
+            window_end = int(anc_span[1])
+            for i in range(len(recs)):
+                ms = min_seqs[i]
+                if ms is None or ms <= child_end or ms > window_end:
+                    continue
+                if not _frame_within_chain(frames, frames_of[i], fid):
+                    continue
+                if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, fid):
+                    continue
+                if _is_bootstrap_path(recs[i].get('path')):
+                    continue
+                if id(recs[i]) in seen:
+                    continue
+                scope_recs.append(recs[i])
+                seen.add(id(recs[i]))
+            # Only keep climbing while the ancestor frame is itself a call.
+            if (frame_kinds.get(fid) or '') != 'call':
+                break
+            child_end = window_end
+            fid = anc.get('parent')
+            layer += 1
     return meta, layers
 
 
@@ -917,6 +940,18 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
     if not span:
         return None
     begin_seq, end_seq = int(span[0]), int(span[1])
+    content_begin = begin_seq
+    if frame_kind == 'include':
+        # S86: an include frame opens at EXT_FCALL_BEGIN (the include *expression*),
+        # but the included file's code only starts at ZEND_INCLUDE_OR_EVAL.  The
+        # records in between evaluate the include argument and belong to the
+        # includer, not to the included file's scope.
+        try:
+            cs = int(frame.get('content_start_seq') or 0)
+        except Exception:
+            cs = 0
+        if cs > content_begin:
+            content_begin = cs
     seq_idx = _seq_to_record_index(frames, recs, ctx)
     begin_idx = seq_idx.get(begin_seq)
     end_idx = seq_idx.get(end_seq)
@@ -961,7 +996,7 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
             ms = min_seqs[i]
             if ms is None or ms > seq0:
                 continue
-            if ms < begin_seq:
+            if ms < content_begin:
                 break
             if not _frame_within(frames_of[i], frame_id):
                 continue
@@ -996,6 +1031,12 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
             break
         a_span = frame_span(frames, cur)
         a_begin = int(a_span[0])
+        try:
+            cs = int(ancestor.get('content_start_seq') or 0)
+            if (ancestor.get('kind') or '') == 'include' and cs > a_begin:
+                a_begin = cs
+        except Exception:
+            pass
         for i in range(len(recs)):
             ms = min_seqs[i]
             if ms is None or ms < a_begin or ms >= child_begin:
@@ -1101,8 +1142,6 @@ def build_seq_to_index(trace_index_records):
 
 def ensure_trace_index(ctx):
     """Ensure trace index records exist in ctx (builds them from `trace.log` and `nodes.csv`)."""
-    global _LAST_TRACE_CTX
-    _LAST_TRACE_CTX = ctx
     recs = ctx.get('trace_index_records')
     if recs is not None:
         return recs
@@ -1114,8 +1153,14 @@ def ensure_trace_index(ctx):
     ctx['trace_seq_to_index'] = build_seq_to_index(recs)
     return recs
 
-def compress_consecutive(items):
-    """Remove consecutive duplicates from an ordered list."""
+def compress_consecutive(items, ctx=None):
+    """Remove consecutive duplicates from an ordered list.
+
+    ``ctx`` must be the per-run context when the legacy include expansion is
+    wanted; the expansion is skipped when the run has a trace frame tree.  It
+    used to be read from a process-global (``_LAST_TRACE_CTX``), which leaked
+    between concurrent runs sharing one interpreter.
+    """
     out = []
     prev = None
     for it in items:
@@ -1123,7 +1168,7 @@ def compress_consecutive(items):
             continue
         out.append(it)
         prev = it
-    ctx = _LAST_TRACE_CTX if isinstance(_LAST_TRACE_CTX, dict) else None
+    ctx = ctx if isinstance(ctx, dict) else None
     # Frame-based scopes already contain the include closure; re-expanding every
     # loc list would duplicate those lines and could pull in locs outside the
     # dynamic frame.  The include expansion is only a legacy-mode remedy.
@@ -1207,6 +1252,19 @@ def _collect_scope_recs_and_locs_raw(*, start_idx: int, funcid: int, ctx: dict):
     frame_scope = _collect_frame_scope_records(start_idx=int(start_idx), funcid=funcid_i, ctx=ctx)
     if frame_scope is not None:
         return frame_scope
+
+    # S88: the frame tree is the authoritative scope; falling back to the legacy
+    # AST funcid walk silently changes semantics, so make it observable once per
+    # run (thread-safe enough for a one-shot flag) before degrading.
+    if isinstance(ctx, dict) and not ctx.get('_scope_legacy_warned'):
+        ctx['_scope_legacy_warned'] = True
+        lg = ctx.get('logger')
+        if lg is not None:
+            try:
+                lg.warning('scope_frame_tree_unavailable_falling_back_to_legacy',
+                           start_idx=int(start_idx), funcid=int(funcid_i))
+            except Exception:
+                pass
 
     stop_id = find_toplevel_stop_id(funcid_i, nodes)
     scope_recs = []
@@ -1485,7 +1543,7 @@ def collect_scope_recs_and_locs(*, start_idx: int, funcid: int, ctx: dict, obj_n
             if extra2:
                 locs.extend(extra2)
     decl_loc = _func_decl_loc(int(funcid), ctx)
-    locs = compress_consecutive(locs)
+    locs = compress_consecutive(locs, ctx=ctx)
     locs = _filter_scope_locs(locs, ctx)
     if decl_loc and decl_loc not in locs:
         locs = [decl_loc] + list(locs)
@@ -1627,7 +1685,7 @@ def process(taint, ctx):
                 if info is not None:
                     ctx['_llm_call_param_arg_info'] = info
 
-    results = compress_consecutive(results)
+    results = compress_consecutive(results, ctx=ctx)
     step['results_count'] = len(results)
     step['results_preview'] = results
     if isinstance(dbg, dict):

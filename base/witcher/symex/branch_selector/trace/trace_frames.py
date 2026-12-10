@@ -65,6 +65,11 @@ def parse_trace_frames(trace_path, max_seq=None):
             'depth': len(stack),
             'include_path': None,
             'include_line': None,
+            'include_seq': None,
+            # S86: first seq that actually executes inside the included file
+            # (the ZEND_INCLUDE_OR_EVAL line); frame begin is the include
+            # expression's EXT_FCALL_BEGIN and belongs to the includer.
+            'content_start_seq': seq,
             'frames_below': None,
             # S50: caller-side argument info (opcode trace is authoritative).
             'sends': [],
@@ -94,6 +99,10 @@ def parse_trace_frames(trace_path, max_seq=None):
         elif _INCLUDE in line and top is not None and top.get('kind') != 'include':
             top['kind'] = 'include'
             top['include_seq'] = seq
+            top['content_start_seq'] = seq
+            m = line.find('op=')
+            if m >= 0:
+                top['include_op'] = line[m + 3:].split(' ', 1)[0].strip() or None
             include_frames.append(top['id'])
         elif _FCALL_END in line:
             if stack:

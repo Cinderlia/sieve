@@ -227,7 +227,7 @@ def _collect_initial_scope_from_start(
     scope_recs, locs, stop_info = ast_var._collect_scope_recs_and_locs_raw(
         start_idx=int(start_idx), funcid=funcid_i, ctx=ctx
     )
-    locs = ast_var.compress_consecutive(list(locs or []))
+    locs = ast_var.compress_consecutive(list(locs or []), ctx=ctx)
     stop_info_d = dict(stop_info or {})
     try:
         entry = ast_var._scope_debug_summary(

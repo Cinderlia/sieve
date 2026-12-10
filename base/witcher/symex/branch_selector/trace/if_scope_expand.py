@@ -461,6 +461,140 @@ def _collect_scope_locs(taint: dict, base_ctx: dict) -> list:
     return out
 
 
+def _chain_from_prop_string(s: str):
+    """S91: build a normalized structural chain (`$a->b->c` -> nested tuples)."""
+    v = (s or '').strip().replace('.', '->').replace(' ', '')
+    if not v:
+        return None
+    if v.endswith(')'):
+        if '(' in v:
+            v = v.split('(', 1)[0]
+        else:
+            v = v[:-1]
+    if '->' in v:
+        left, right = v.rsplit('->', 1)
+        base = _chain_from_prop_string(left)
+        prop = _normalize_name(right)
+        if base is None or not prop:
+            return None
+        return ('prop', base, prop)
+    if '[' in v:
+        v = v.split('[', 1)[0].strip()
+    nm = _normalize_name(v)
+    if not nm:
+        return None
+    return ('var', nm)
+
+
+def _chain_key(tt: str, name: str):
+    """S91: chain key for a taint / AST node, e.g. ('prop', ('var','obj'), 'a')."""
+    t = (tt or '').strip()
+    v = (name or '').strip()
+    if not t or not v:
+        return None
+    if t == 'AST_PARAM':
+        t = 'AST_VAR'
+    if t == 'AST_VAR':
+        nm = _normalize_name(v)
+        return ('var', nm) if nm else None
+    if t == 'AST_DIM':
+        base = _chain_from_prop_string(_split_dim_base(v))
+        return ('dim', base) if base is not None else None
+    if t == 'AST_PROP':
+        return _chain_from_prop_string(v)
+    if t == 'AST_METHOD_CALL':
+        left, right = _split_prop_like(v)
+        base = _chain_from_prop_string(left)
+        nm = _normalize_name(_strip_call_parens(right))
+        if base is None or not nm:
+            return None
+        return ('call', base, nm)
+    if t == 'AST_CALL':
+        nm = _normalize_name(_strip_call_parens(v))
+        return ('call', None, nm) if nm else None
+    if t == 'AST_STATIC_CALL':
+        left, right = _split_static_call(v)
+        cls = _normalize_name(left)
+        nm = _normalize_name(_strip_call_parens(right))
+        if not nm:
+            return None
+        return ('static', cls, nm)
+    return None
+
+
+def _normalize_chain(chain, aliases):
+    """S91(2): rewrite alias variables (`$obj = $this`) to their origin."""
+    if not chain or not aliases:
+        return chain
+    t = chain[0]
+    if t == 'var':
+        nm = chain[1]
+        if nm in aliases:
+            return ('var', aliases[nm])
+        return chain
+    if t == 'prop':
+        return ('prop', _normalize_chain(chain[1], aliases), chain[2])
+    if t == 'dim':
+        return ('dim', _normalize_chain(chain[1], aliases))
+    if t == 'call':
+        return ('call', _normalize_chain(chain[1], aliases), chain[2])
+    return chain
+
+
+_ASSIGN_ALIAS_CACHE = {}
+
+
+def _assign_alias_map(nodes, children_of):
+    """S91(2): funcid -> {var: 'this'} for simple `$var = $this` AST chains."""
+    key = (id(nodes), len(nodes or {}))
+    cached = _ASSIGN_ALIAS_CACHE.get(key)
+    if isinstance(cached, dict):
+        return cached
+    raw = {}
+    for nid, nx in (nodes or {}).items():
+        if (nx or {}).get('type') != 'AST_ASSIGN':
+            continue
+        kids = list(children_of.get(int(nid), []) or [])
+        kids.sort(key=lambda c: (nodes.get(c) or {}).get('childnum')
+                  if (nodes.get(c) or {}).get('childnum') is not None else 10 ** 9)
+        if len(kids) < 2:
+            continue
+
+        def _vname(xid):
+            xn = (nodes or {}).get(int(xid)) or {}
+            if (xn.get('type') or '') != 'AST_VAR':
+                return ''
+            ss = get_string_children(int(xid), children_of, nodes)
+            return _normalize_name(ss[0][1] if ss else '')
+
+        lhs = _vname(kids[0])
+        rhs = _vname(kids[1])
+        fid = (nodes.get(int(nid)) or {}).get('funcid')
+        if not lhs or not rhs or fid is None:
+            continue
+        raw.setdefault(int(fid), {})[lhs] = rhs
+    alias = {}
+    for fid, m in raw.items():
+        out = {}
+        for lhs in m:
+            cur, seen, guard = lhs, {lhs}, 0
+            while guard < 8:
+                guard += 1
+                nxt = m.get(cur)
+                if not nxt or nxt in seen:
+                    break
+                seen.add(nxt)
+                cur = nxt
+            if cur == 'this':
+                out[lhs] = 'this'
+        if out:
+            alias[fid] = out
+    if len(_ASSIGN_ALIAS_CACHE) > 8:
+        _ASSIGN_ALIAS_CACHE.clear()
+    _ASSIGN_ALIAS_CACHE[key] = alias
+    return alias
+
+
 def _match_scope_nodes(
     *,
     target_parts: Set[Tuple[str, str]],
@@ -470,72 +604,131 @@ def _match_scope_nodes(
     loc_to_records: Dict[Tuple[str, int], List[dict]],
     loc_to_min_seq: Dict[Tuple[str, int], int],
     node_parts_cache: Optional[Dict[int, Set[Tuple[str, str]]]] = None,
+    target_chains: Optional[Set[tuple]] = None,
+    node_chain_cache: Optional[Dict[int, Optional[tuple]]] = None,
+    alias_map: Optional[Dict[int, Dict[str, str]]] = None,
 ) -> Set[int]:
-    """Return seqs whose nodes in the given scope match the target variable/call name parts."""
+    """Return seqs whose nodes in the given scope match the target taint.
+
+    S91: matching is chain-exact (`$this->a` only matches `$this->a`, not any
+    node named `a`) so same-named properties of different objects no longer
+    pollute each other.  A name-parts fallback keeps recall for shapes the
+    chain parser cannot build; it only runs when the exact pass found nothing.
+    """
     out: Set[int] = set()
     if not target_parts:
         return out
-    for loc in scope_locs or []:
-        pr = _loc_to_path_line(loc)
-        if not pr:
-            continue
-        recs = loc_to_records.get(pr) or []
-        if not recs:
-            continue
-        min_seq = None
-        if isinstance(loc, dict) and loc.get('seq') is not None:
-            try:
-                min_seq = int(loc.get('seq'))
-            except Exception:
-                min_seq = None
-        if min_seq is None:
-            min_seq = loc_to_min_seq.get(pr)
-            if min_seq is None:
+    locs = list(scope_locs or [])
+
+    def _node_chain(nid_i, tt, nm):
+        ch = None
+        if node_chain_cache is not None:
+            sentinel = ('__cached__',)
+            got = node_chain_cache.get(int(nid_i), sentinel)
+            if got is not sentinel:
+                return got
+        ch = _chain_key(tt, nm)
+        if node_chain_cache is not None:
+            node_chain_cache[int(nid_i)] = ch
+        return ch
+
+    def _iter_matches(*, exact: bool) -> Set[int]:
+        found: Set[int] = set()
+        for loc in locs:
+            pr = _loc_to_path_line(loc)
+            if not pr:
                 continue
-        for rec in recs:
-            for nid in rec.get('node_ids') or []:
+            recs = loc_to_records.get(pr) or []
+            if not recs:
+                continue
+            min_seq = None
+            if isinstance(loc, dict) and loc.get('seq') is not None:
                 try:
-                    nid_i = int(nid)
+                    min_seq = int(loc.get('seq'))
                 except Exception:
+                    min_seq = None
+            if min_seq is None:
+                min_seq = loc_to_min_seq.get(pr)
+                if min_seq is None:
                     continue
-                cached_parts = None
-                if node_parts_cache is not None:
-                    cached_parts = node_parts_cache.get(int(nid_i))
-                if cached_parts is not None:
-                    if any((p_tt, p_nm) in target_parts for p_tt, p_nm in cached_parts):
-                        out.add(int(min_seq))
-                        break
-                    continue
-                nx = nodes.get(nid_i) or {}
-                tt = (nx.get('type') or '').strip()
-                if tt not in _ALLOWED_TYPES:
-                    if node_parts_cache is not None:
-                        node_parts_cache[int(nid_i)] = set()
-                    continue
-                nm = ''
-                if tt == 'AST_PARAM':
-                    ss = get_string_children(nid_i, children_of, nodes)
-                    nm = (ss[0][1] if ss else '')
-                else:
-                    nm = _node_source_str_with_this(nid_i, tt, nodes, children_of, '')
-                if not nm:
-                    if node_parts_cache is not None:
-                        node_parts_cache[int(nid_i)] = set()
-                    continue
-                parts = _split_var_parts(tt, nm)
-                if not parts:
-                    if node_parts_cache is not None:
-                        node_parts_cache[int(nid_i)] = set()
-                    continue
-                parts_set = set(parts)
-                if node_parts_cache is not None:
-                    node_parts_cache[int(nid_i)] = parts_set
-                if any((p_tt, p_nm) in target_parts for p_tt, p_nm in parts):
-                    out.add(int(min_seq))
+            for rec in recs:
+                hit = False
+                for nid in rec.get('node_ids') or []:
+                    try:
+                        nid_i = int(nid)
+                    except Exception:
+                        continue
+                    if exact:
+                        ch = None
+                        if node_chain_cache is not None:
+                            got = node_chain_cache.get(nid_i, ('__missing__',))
+                            if got != ('__missing__',):
+                                ch = got
+                        if ch is None:
+                            nx = nodes.get(nid_i) or {}
+                            tt = (nx.get('type') or '').strip()
+                            if tt not in _ALLOWED_TYPES:
+                                if node_chain_cache is not None:
+                                    node_chain_cache[nid_i] = None
+                                continue
+                            nm = _node_source_str_with_this(nid_i, tt, nodes, children_of, '')
+                            if not nm:
+                                if node_chain_cache is not None:
+                                    node_chain_cache[nid_i] = None
+                                continue
+                            ch = _node_chain(nid_i, tt, nm)
+                        if ch is not None and alias_map:
+                            try:
+                                _fid = (nodes.get(nid_i) or {}).get('funcid')
+                                _fid = int(_fid) if _fid is not None else None
+                            except Exception:
+                                _fid = None
+                            _al = alias_map.get(_fid) if _fid is not None else None
+                            if _al:
+                                ch = _normalize_chain(ch, _al)
+                        if ch is not None and ch in target_chains:
+                            hit = True
+                            break
+                    else:
+                        cached_parts = None
+                        if node_parts_cache is not None:
+                            cached_parts = node_parts_cache.get(nid_i)
+                        if cached_parts is not None:
+                            if any((p_tt, p_nm) in target_parts for p_tt, p_nm in cached_parts):
+                                hit = True
+                                break
+                            continue
+                        nx = nodes.get(nid_i) or {}
+                        tt = (nx.get('type') or '').strip()
+                        if tt not in _ALLOWED_TYPES:
+                            if node_parts_cache is not None:
+                                node_parts_cache[nid_i] = set()
+                            continue
+                        if tt == 'AST_PARAM':
+                            ss = get_string_children(nid_i, children_of, nodes)
+                            nm = (ss[0][1] if ss else '')
+                        else:
+                            nm = _node_source_str_with_this(nid_i, tt, nodes, children_of, '')
+                        if not nm:
+                            if node_parts_cache is not None:
+                                node_parts_cache[nid_i] = set()
+                            continue
+                        parts_set = set(_split_var_parts(tt, nm))
+                        if node_parts_cache is not None:
+                            node_parts_cache[nid_i] = parts_set
+                        if any((p_tt, p_nm) in target_parts for p_tt, p_nm in parts_set):
+                            hit = True
+                            break
+                if hit:
+                    found.add(int(min_seq))
                     break
-            if int(min_seq) in out:
-                break
-    return out
+        return found
+
+    if target_chains:
+        out = _iter_matches(exact=True)
+        if out:
+            return out
+    return _iter_matches(exact=False)
 
 
 def _select_near_far(
@@ -798,6 +991,22 @@ def _expand_one_seq(
         _t_collect_us = 0
         _t_match_us = 0
     node_parts_cache: Optional[Dict[int, Set[Tuple[str, str]]]] = {} if len(taints or []) > 1 else None
+    node_chain_cache = {} if len(taints or []) > 1 else None
+    alias_map = _assign_alias_map(nodes, children_of)
+    taint_funcid = None
+    if alias_map:
+        for _tnid in (st.get('targets') or []):
+            try:
+                _fid = ((nodes or {}).get(int(_tnid)) or {}).get('funcid')
+            except Exception:
+                _fid = None
+            if _fid is None:
+                continue
+            try:
+                taint_funcid = int(_fid)
+            except Exception:
+                taint_funcid = None
+            break
     for t in taints:
         tt = (t.get('type') or '').strip()
         if tt not in _ALLOWED_TYPES:
@@ -806,6 +1015,14 @@ def _expand_one_seq(
         target_parts = set(_split_var_parts(tt, tn))
         if not target_parts:
             continue
+        target_chains = set()
+        chain = _chain_key(tt, tn)
+        if chain is not None:
+            target_chains.add(chain)
+            if taint_funcid is not None:
+                _al = alias_map.get(taint_funcid) if alias_map else None
+                if _al:
+                    target_chains.add(_normalize_chain(chain, _al))
         if timing_on:
             _t_collect_start = time.perf_counter_ns()
         scope_locs = _collect_scope_locs(t, base_ctx)
@@ -823,6 +1040,9 @@ def _expand_one_seq(
             loc_to_records=loc_to_records,
             loc_to_min_seq=loc_to_min_seq,
             node_parts_cache=node_parts_cache,
+            target_chains=target_chains,
+            node_chain_cache=node_chain_cache,
+            alias_map=alias_map,
         )
         if timing_on:
             _t_match_us += int((time.perf_counter_ns() - _t_match_start) / 1000)
@@ -915,6 +1135,15 @@ def expand_if_seq_groups_stream(
                 except Exception:
                     seq_i = None
                 picked = list(rel_seqs or []) or ([seq_i] if seq_i is not None else None)
+                if logger is not None:
+                    # S89: an expanded seq failing must be visible, otherwise the
+                    # slice silently falls back to the raw rel_seqs.
+                    try:
+                        logger.warning("expand_if_seq_failed", seq=seq_i,
+                                       error=repr(sys.exc_info()[1]),
+                                       fallback_seqs=len(picked or []))
+                    except Exception:
+                        pass
             if seq_i is None or picked is None:
                 continue
             if logger is not None and (processed % 50 == 0 or processed == total):
