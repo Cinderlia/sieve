@@ -1228,16 +1228,27 @@ async function main(){
         }
         
         const baseCookieHeader = await cookiesToHeader(workerPage, cfg.baseSite);
-        const noParamPre = await quickPrecheck(workerPage, baseUrl, "GET", "", baseCookieHeader, baseUrl);
+        // S78: a POST endpoint cannot be probed without its body, so probe with the real
+        // full parameter set and let the full-param branch reuse the result.
+        const hasPostParams = Object.keys(allPost).length > 0;
+        const probeMethod = hasPostParams ? "POST" : "GET";
+        const probeUrl = hasPostParams ? buildUrlWithGet(baseUrl, allGet) : baseUrl;
+        const probePostData = hasPostParams ? buildPostBody(allPost) : "";
+        const probeCookieHeader = hasPostParams
+            ? mergeCookieHeaders(baseCookieHeader, buildCookieString(allCookie))
+            : baseCookieHeader;
+        const noParamPre = await quickPrecheck(workerPage, probeUrl, probeMethod, probePostData, probeCookieHeader, baseUrl);
         if (sessionEpoch !== localSessionEpoch){
             console.log(`[PM-DEBUG] Discard stale no-param probe result for ${baseUrl}; session epoch changed ${localSessionEpoch}->${sessionEpoch}`);
             return await processOne(workerPage, baseUrl);
         }
         
-        if (!noParamPre.skip){
+        if (!hasPostParams && !noParamPre.skip){
             const id = nid;
             nid += 1;
-            const headers = baseCookieHeader ? {"cookie": baseCookieHeader} : {};
+            // S78: do not persist the session cookie header (PHPSESSID) into afl_request_data.json;
+            // parameter cookies, when any, are handled by the full-param branch below.
+            const headers = {};
             const wasAdded = addRequestEntry(reqs, id, baseUrl, "GET", "", headers);
             if (wasAdded) added += 1;
             console.log(`[PM] add url=${baseUrl} method=GET get=0 post=0 cookie=0 keepReason=pass-without-params ms=${Date.now() - t0}`);
@@ -1245,7 +1256,7 @@ async function main(){
             return;
         }
         
-        if (noParamPre.status >= 400 && noParamPre.status < 600){
+        if (!hasPostParams && noParamPre.status >= 400 && noParamPre.status < 600){
             skipCount += 1;
             const loc = noParamPre.headers && noParamPre.headers.location ? noParamPre.headers.location : undefined;
             const debug = await buildProgressDebug(noParamPre, "GET", baseUrl, "", baseCookieHeader);
@@ -1283,7 +1294,7 @@ async function main(){
         const fullUrl = buildUrlWithGet(baseUrl, allGet);
         const fullPostData = buildPostBody(allPost);
         const fullCookieHeader = mergeCookieHeaders(await cookiesToHeader(workerPage, cfg.baseSite), buildCookieString(allCookie));
-        const fullPre = await quickPrecheck(workerPage, fullUrl, fullMethod, fullPostData, fullCookieHeader, baseUrl);
+        const fullPre = hasPostParams ? noParamPre : await quickPrecheck(workerPage, fullUrl, fullMethod, fullPostData, fullCookieHeader, baseUrl);
         if (sessionEpoch !== localSessionEpoch){
             console.log(`[PM-DEBUG] Discard stale full-param probe result for ${baseUrl}; session epoch changed ${localSessionEpoch}->${sessionEpoch}`);
             return await processOne(workerPage, baseUrl);

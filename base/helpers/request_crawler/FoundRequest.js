@@ -146,14 +146,25 @@ export class FoundRequest  {
         return pathname;
     }
 
+    // S72: collapse only parameters whose whole value is a Q placeholder run (e.g. ?x=QQQQ -> ?x=Q).
+    // Real values (id=22, price=2022, a nickname such as QQ, ...) are kept as-is.
+    // Only Q runs are placeholders: the old [Q2]+ regex also folded real numbers like id=22.
+    _placeholderValue(val){
+        return /^Q{2,}$/.test(val) ? val[0] : val;
+    }
+
+    _collapsePlaceholderRuns(s){
+        return s.replace(/([?&][^=&#]*=)([^&#]*)/g, (m, pre, val) => pre + this._placeholderValue(val));
+    }
+
     cleanURLParamRepeats(){
         var newvars = "";
         if (!this._url.search && this._urlstr.search("#.*[?]") > -1 ){
-            this._urlstr = this._urlstr.replace(/([Q2])[Q2]+/g,"$1")
+            this._urlstr = this._collapsePlaceholderRuns(this._urlstr);
             this._url = new URL(this._urlstr);
             console.log(`NEW SEARCH ${this._urlstr}`);
         } else {
-            this._url.search = this._url.search.replace(/([Q2])[Q2]+/g,"$1")
+            this._url.search = this._collapsePlaceholderRuns(this._url.search);
             this._urlstr = this._url.href;
             if (this._url.search){
                 //console.log(`Cleaned up VARS => ${this._url.search}  ---> ${this._urlstr}`);
@@ -205,7 +216,8 @@ export class FoundRequest  {
         let newPostData = "";
         for (let p of postArray){
             let {key,value} = this.extractKeyValue(p);
-            value = value.replace(/([Q2])[Q2]+/g,"$1")
+            // S72: collapse only whole-value Q placeholder runs; real numeric/alphanumeric values are kept.
+            value = this._placeholderValue(value);
             newPostData += `&${key}=${value}`;
         }
 

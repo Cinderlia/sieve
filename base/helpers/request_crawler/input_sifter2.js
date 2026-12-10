@@ -462,13 +462,13 @@ export class AppData{
             let prevURL = savedReq.getURL();
             let prevPathname = savedReq.getPathname();
 
-            if (prevURL.href === soughtURL.href && savedReq.postData === soughtRequest.postData() && savedReq.hash === soughtURL.hash){
+            if (prevURL.href === soughtURL.href && savedReq.postData() === soughtRequest.postData() && savedReq.getURL().hash === soughtURL.hash){
                 return true;
             }
             if (forceMatch){
                 return false;
             }
-            if (prevPathname === soughtPathname && (!soughtURL.hash || savedReq.hash === soughtURL.hash)){
+            if (prevPathname === soughtPathname && (!soughtURL.hash || savedReq.getURL().hash === soughtURL.hash)){
 
                 if (postData.startsWith("<?xml")){
                     let testPostData = savedReq.postData();

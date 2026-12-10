@@ -128,22 +128,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                 crawler_cfg["timeout"] = args.timeout
     
             rc = _run_param_minimizer(base_url, str(base_appdir), cfg, crawler_cfg)
-            if rc == 0:
+            # S68: rc 0 = success, 3 = disabled by config. Both mean "no need to rerun";
+            # only a successful run can build the entry-file filter (disabled keeps it None).
+            if rc in (0, 3):
                 update_initial_urls_meta(init_state_path, {"param_scan": True})
-                
-                valid_entry_files = set()
-                try:
-                    with open(base_appdir / "afl_request_data.json", "r", encoding="utf-8") as rf:
-                        data = json.load(rf)
-                        reqs = data.get("requestsFound", {})
-                        for req in reqs.values():
-                            if req.get("from") == "initialParamMin":
-                                u = req.get("_urlstr", "")
-                                if u:
-                                    base_u = u.split("?")[0].split("#")[0]
-                                    valid_entry_files.add(base_u)
-                except Exception:
-                    pass
+                if rc == 0:
+                    valid_entry_files = set()
+                    try:
+                        with open(base_appdir / "afl_request_data.json", "r", encoding="utf-8") as rf:
+                            data = json.load(rf)
+                            reqs = data.get("requestsFound", {})
+                            for req in reqs.values():
+                                if req.get("from") == "initialParamMin":
+                                    u = req.get("_urlstr", "")
+                                    if u:
+                                        base_u = u.split("?")[0].split("#")[0]
+                                        valid_entry_files.add(base_u)
+                    except Exception:
+                        pass
 
     if run_code_scan:
         code_urls = list(raw_code_urls)
@@ -446,9 +448,11 @@ def update_initial_urls_meta(path: Path, init_updates: dict) -> None:
 def _run_param_minimizer(base_url: str, base_appdir: str, cfg: dict, crawler_cfg: dict) -> int:
     pm_cfg = cfg.get("param_minimizer", {})
     if pm_cfg is False:
-        return
+        print("[initial_url] param_minimizer disabled by config")
+        return 3
     if isinstance(pm_cfg, dict) and not pm_cfg.get("enabled", True):
-        return
+        print("[initial_url] param_minimizer disabled by config")
+        return 3
 
     urls_path = str(Path(base_appdir) / "initial_urls.txt")
     params_path = str(Path(base_appdir) / "initial_urls.json")
