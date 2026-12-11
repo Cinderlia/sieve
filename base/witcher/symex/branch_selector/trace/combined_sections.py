@@ -132,6 +132,198 @@ def _fast_any_kind_match(code: str) -> Dict[str, bool]:
     }
 
 
+_BRANCH_CALL_RE = re.compile(r"(?<![\w>$:])([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_BRANCH_CALL_SKIP = {
+    "if", "elseif", "switch", "while", "for", "foreach", "array", "isset", "empty",
+    "unset", "function", "fn", "return", "echo", "print", "include", "require",
+    "include_once", "require_once", "new", "list", "match", "and", "or", "xor",
+    "print_r", "var_dump",
+}
+_GUARD_HINT_RE = re.compile(r"\b(exit|die|return|throw|header)\b", re.IGNORECASE)
+
+
+def _branch_call_names(code: str) -> List[str]:
+    out: List[str] = []
+    seen: Set[str] = set()
+    for m in _BRANCH_CALL_RE.finditer(code or ""):
+        name = m.group(1)
+        if name in _BRANCH_CALL_SKIP or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out[:4]
+
+
+def _augment_branch_lines(
+    *,
+    lines: List[dict],
+    rec: dict,
+    min_seq: int,
+    nodes: dict,
+    children_of: dict,
+    trace_index_records: List[dict],
+    scope_root: str,
+    trace_index_path: str,
+    windows_root: str,
+    max_callee_lines: int = 8,
+    max_guard_lines: int = 3,
+) -> List[dict]:
+    """Append bounded callee-body and post-branch lines to a branch section."""
+    if not isinstance(lines, list) or not lines:
+        return lines
+    anchor = None
+    for it in lines:
+        if not isinstance(it, dict) or it.get("seq") is None:
+            continue
+        try:
+            if int(it.get("seq")) == int(min_seq):
+                anchor = it
+                break
+        except Exception:
+            continue
+    if anchor is None:
+        return lines
+    seen_locs = set()
+    for it in lines:
+        if not isinstance(it, dict):
+            continue
+        p = str(it.get("path") or "")
+        ln = it.get("line")
+        if p and ln is not None:
+            seen_locs.add((p, int(ln)))
+    pos = None
+    rec_index = rec.get("index")
+    for i, r in enumerate(trace_index_records or []):
+        if r is rec or (rec_index is not None and r.get("index") == rec_index):
+            pos = i
+            break
+    if pos is None:
+        return lines
+    extra_locs: List[Tuple[str, int]] = []
+
+    def _add_extra(p: str, ln: int) -> bool:
+        if not p or ln is None:
+            return False
+        key = (p, int(ln))
+        if key in seen_locs:
+            return False
+        seen_locs.add(key)
+        extra_locs.append(key)
+        return True
+
+    names = _branch_call_names(anchor.get("code") or "")
+    if names:
+        callee_ids: Set[int] = set()
+        for nid, nx in (nodes or {}).items():
+            if not isinstance(nx, dict):
+                continue
+            if (nx.get("type") or "") not in ("AST_FUNC_DECL", "AST_METHOD"):
+                continue
+            if (nx.get("name") or "") in names:
+                try:
+                    callee_ids.add(int(nid))
+                except Exception:
+                    continue
+        if callee_ids:
+            remaining = int(max_callee_lines)
+            for r in (trace_index_records or [])[pos + 1:]:
+                hit = False
+                for nid in r.get("node_ids") or []:
+                    nx = (nodes or {}).get(int(nid)) or {}
+                    try:
+                        if int(nx.get("funcid")) in callee_ids:
+                            hit = True
+                            break
+                    except Exception:
+                        continue
+                if not hit:
+                    continue
+                if _add_extra(str(r.get("path") or ""), r.get("line")):
+                    remaining -= 1
+                    if remaining <= 0:
+                        break
+
+    same_path = str(rec.get("path") or "")
+    remaining = int(max_guard_lines)
+    for r in (trace_index_records or [])[pos + 1:]:
+        if str(r.get("path") or "") != same_path:
+            continue
+        if _add_extra(same_path, r.get("line")):
+            remaining -= 1
+            if remaining <= 0:
+                break
+
+    if not extra_locs:
+        return lines
+    extra_lines = map_result_set_to_source_lines(
+        scope_root,
+        list(extra_locs),
+        trace_index_path=trace_index_path,
+        windows_root=windows_root,
+    )
+    out = list(lines)
+    for it in extra_lines or []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            it = dict(it)
+        except Exception:
+            continue
+        code = str(it.get("code") or "")
+        if _GUARD_HINT_RE.search(code):
+            it["guard"] = True
+        out.append(it)
+    return out
+
+
+def _switch_case_entries(
+    *,
+    switch_ids: List[int],
+    nodes: dict,
+    children_of: dict,
+    top_id_to_file: dict,
+    trace_index_records: List[dict],
+    reader,
+    max_items: int = 12,
+) -> List[dict]:
+    """Render switch case labels as pseudo section lines."""
+    out: List[dict] = []
+    seen = set()
+    for sid in switch_ids or []:
+        try:
+            parent_path = str(top_id_to_file.get(int(sid)) or "")
+        except Exception:
+            parent_path = ""
+        for cid in children_of.get(int(sid)) or []:
+            node = (nodes or {}).get(int(cid)) or {}
+            if (node.get("type") or "") != "AST_SWITCH_CASE":
+                continue
+            code = " ".join(str(node.get("code") or "").split())[:160]
+            if not code:
+                path = str(top_id_to_file.get(int(cid)) or parent_path)
+                line = node.get("lineno")
+                if path and line:
+                    try:
+                        code = " ".join((reader.get_line(path, int(line)) or "").split())[:160]
+                    except Exception:
+                        code = ""
+            if not code:
+                continue
+            seq = None
+            for rec in trace_index_records or []:
+                if any(int(n) == int(cid) for n in (rec.get("node_ids") or [])):
+                    seq = rec.get("min_seq")
+                    break
+            key = (code, seq)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"seq": seq, "code": code, "kind": "switch_case"})
+            if len(out) >= int(max_items):
+                return out
+    return out
+
+
 def iter_combined_sections(
     *,
     trace_index_records: List[dict],
@@ -383,6 +575,26 @@ def iter_combined_sections(
                                 line=rec.get("line"),
                             )
                         continue
+                    lines = _augment_branch_lines(
+                        lines=lines,
+                        rec=rec,
+                        min_seq=int(min_seq),
+                        nodes=nodes,
+                        children_of=children_of,
+                        trace_index_records=trace_index_records,
+                        scope_root=scope_root,
+                        trace_index_path=trace_index_path,
+                        windows_root=windows_root,
+                    )
+                    if switch_ids:
+                        lines = list(lines or []) + _switch_case_entries(
+                            switch_ids=switch_ids,
+                            nodes=nodes,
+                            children_of=children_of,
+                            top_id_to_file=top_id_to_file,
+                            trace_index_records=trace_index_records,
+                            reader=reader,
+                        )
                     sig = _build_sig(lines)
                     yielded_if.add(int(min_seq))
                     if_path = norm_nodes_path(str(rec.get("path") or "")) if rec.get("path") else ""

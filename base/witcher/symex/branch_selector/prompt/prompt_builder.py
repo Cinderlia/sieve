@@ -3,6 +3,7 @@ Build the branch-selection prompt text and format per-seq code sections.
 """
 
 import os
+import re
 import sys
 from typing import Dict, Iterable, List, Optional
 
@@ -12,6 +13,8 @@ if _ROOT not in sys.path:
 
 from common.app_config import append_app_name_to_prompt, load_symex_app_config
 from common.logger import Logger
+
+_NESTED_BRANCH_RE = re.compile(r"^(if|elseif|else|switch|case|default)\b", re.IGNORECASE)
 
 BASE_PROMPT = """You are a penetration testing expert specializing in attack surface analysis, tasked with identifying all possible branch paths that could be controlled by the user.
 Your goal is to maximize the coverage of symbolic execution as much as possible, discovering as many potential attack vectors as possible.
@@ -76,63 +79,99 @@ def build_prompt(*, sections: Iterable[dict], separator: str, base_prompt: Optio
 
 # Summary: Collapse mapped source lines into a compact, optionally marked prompt section for one seq.
 def format_section(seq: int, lines: List[Dict], mark_seqs: Optional[Iterable[int]] = None, logger: Optional[Logger] = None) -> Dict:
-    code_lines = []
     mark_set = set()
+    mark_order = []
     for ms in mark_seqs or []:
         try:
-            mark_set.add(int(ms))
+            msi = int(ms)
         except Exception:
             continue
-    grouped_keys = []
-    best_by_key = {}
+        if msi not in mark_set:
+            mark_set.add(msi)
+            mark_order.append(msi)
+    by_seq = {}
+    case_entries = []
+    normal = []
+    seen_case = set()
     for it in lines or []:
         if not isinstance(it, dict):
             continue
-        p = it.get("path")
-        ln = it.get("line")
-        if p and ln is not None:
-            key = (str(p), int(ln))
-        else:
-            key = ("__code__", (it.get("code") or "").strip())
-        if key not in best_by_key:
-            best_by_key[key] = it
-            grouped_keys.append(key)
+        if it.get("kind") == "switch_case":
+            code = (it.get("code") or "").strip()
+            if not code:
+                continue
+            key = (code, it.get("seq"))
+            if key in seen_case:
+                continue
+            seen_case.add(key)
+            case_entries.append(it)
             continue
+        normal.append(it)
         try:
             si = int(it.get("seq")) if it.get("seq") is not None else None
         except Exception:
             si = None
-        if si is not None and (int(si) == int(seq) or int(si) in mark_set):
-            best_by_key[key] = it
-    for key in grouped_keys:
-        it = best_by_key.get(key)
-        if not isinstance(it, dict):
+        if si is not None and si in mark_set:
+            by_seq.setdefault(si, it)
+
+    def _key(it: dict):
+        p = it.get("path")
+        ln = it.get("line")
+        if p and ln is not None:
+            return (str(p), int(ln))
+        return ("__code__", (it.get("code") or "").strip())
+
+    ordered = []
+    seen_keys = set()
+    for msi in mark_order:
+        it = by_seq.get(msi)
+        if it is None:
             continue
-        s = it.get("seq")
+        key = _key(it)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ordered.append(it)
+    for it in normal:
+        key = _key(it)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ordered.append(it)
+
+    code_lines = []
+    for msi in mark_order:
+        it = by_seq.get(msi)
+        if it is not None and it.get("path"):
+            code_lines.append("# branch %s:%s (seq %d)" % (it.get("path"), it.get("line"), msi))
+        else:
+            code_lines.append("# branch (seq %d)" % msi)
+    for it in case_entries:
         code = (it.get("code") or "").strip()
-        if s is None:
-            continue
+        s = it.get("seq")
         try:
-            si = int(s)
+            code_lines.append("# case (seq %d): %s" % (int(s), code))
         except Exception:
+            code_lines.append("# case: %s" % code)
+    guard_header = False
+    for it in ordered:
+        code = (it.get("code") or "").strip()
+        if not code:
             continue
-        if int(si) in mark_set:
-            code_lines.append(f"{int(si)} {code}".rstrip())
+        if it.get("guard") and not guard_header:
+            code_lines.append("# guard (conditional body)")
+            guard_header = True
+        try:
+            si = int(it.get("seq")) if it.get("seq") is not None else None
+        except Exception:
+            si = None
+        if si is not None and si in mark_set:
+            code_lines.append(f"{si} {code}".rstrip())
+        elif _NESTED_BRANCH_RE.match(code):
+            code_lines.append(f"# nested: {code}".rstrip())
         else:
             code_lines.append(f"{code}".rstrip())
-    marked = []
-    marked_seen = set()
-    for line in code_lines:
-        if not line:
-            continue
-        head = line.split(" ", 1)[0].strip()
-        try:
-            si = int(head)
-        except Exception:
-            continue
-        if si in mark_set and si not in marked_seen:
-            marked_seen.add(si)
-            marked.append(int(si))
+    marked = [msi for msi in mark_order]
     out = {"seq": int(seq), "code": "\n".join(code_lines), "mark_seqs": marked}
     if logger is not None:
         logger.debug("section_formatted", seq=int(seq), lines=len(code_lines))

@@ -86,6 +86,40 @@ class ScopeSubsetFolder:
             except Exception:
                 pass
             nxt['mark_seqs'] = sorted(marks)
+            try:
+                union = set(_ensure_int_list(cur.get('scope_seqs') or []))
+                union.update(_ensure_int_list(nxt.get('scope_seqs') or []))
+                if union:
+                    nxt['scope_seqs'] = sorted(union)
+            except Exception:
+                pass
+            merged_lines = []
+            seen = set()
+            for it in list(cur.get('lines') or []) + list(nxt.get('lines') or []):
+                if not isinstance(it, dict):
+                    continue
+                key = (it.get('path'), it.get('line'), it.get('seq'))
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged_lines.append(it)
+            merged = False
+            if merged_lines:
+                try:
+                    from branch_selector.prompt.prompt_builder import format_section
+                    rendered = format_section(int(nxt.get('seq') or 0), merged_lines, nxt.get('mark_seqs'))
+                    nxt['lines'] = merged_lines
+                    nxt['code'] = rendered.get('code') or nxt.get('code')
+                    merged = True
+                except Exception:
+                    merged = False
+            if not merged:
+                cur_code = (cur.get('code') or '').rstrip()
+                nxt_code = (nxt.get('code') or '').lstrip()
+                if cur_code and nxt_code and cur_code != nxt_code:
+                    nxt['code'] = cur_code + "\n" + nxt_code
+                elif cur_code and not nxt_code:
+                    nxt['code'] = cur_code
             self._pending = nxt
             return []
         self._pending = nxt
