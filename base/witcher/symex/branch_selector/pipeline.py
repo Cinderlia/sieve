@@ -42,6 +42,7 @@ from branch_selector.prompt.sql_prompt_builder import build_prompt as build_sql_
 from branch_selector.prompt.xss_prompt_builder import build_prompt as build_xss_prompt, format_section as format_xss_section
 from branch_selector.prompt.cmd_prompt_builder import build_prompt as build_cmd_prompt, format_section as format_cmd_section
 from branch_selector.trace.combined_sections import iter_combined_sections
+from branch_selector.trace.if_registry import IfRegistry
 from branch_selector.trace.if_scope_expand import _expand_one_seq, _precompute_expand_indices
 from branch_selector.sim.test_simulator import simulate_response, write_prompt_text, write_response_json
 from branch_selector.trace.trace_extract import (
@@ -1666,11 +1667,22 @@ async def _handle_llm_response(
     if_loc_by_seq: Optional[Dict[int, Tuple[str, int]]] = None,
     remaining_seeds: int = 0,
     emit_items: Optional[List[dict]] = None,
+    if_registry: Optional[IfRegistry] = None,
+    if_prompt_seqs: Optional[List[int]] = None,
     logger: Optional[Logger] = None,
 ):
     tasks = []
     seen = set()
     total = 0
+    if if_registry is not None and not (sql_mode or xss_mode or cmd_mode):
+        try:
+            seqs_groups = [if_registry.expand_group(g) for g in (seqs_groups or [])]
+            selected_now = [s for g in seqs_groups for s in (g or [])]
+            if if_prompt_seqs:
+                if_registry.record_outcome(if_prompt_seqs, selected_now)
+        except Exception:
+            if logger is not None:
+                logger.warning("if_registry_expand_failed", prompt_seqs=len(if_prompt_seqs or []))
     for group in seqs_groups or []:
         for s in group or []:
             try:
@@ -1682,6 +1694,8 @@ async def _handle_llm_response(
             seen.add(si)
             if not (sql_mode or xss_mode or cmd_mode):
                 loc = (if_loc_by_seq or {}).get(int(si))
+                if not loc and if_registry is not None:
+                    loc = if_registry.get_loc(int(si))
                 if loc:
                     try:
                         from skip_cache.if_stmt_counter import should_skip
@@ -1781,6 +1795,7 @@ async def _flush_buffer(
     analyze_tasks: set,
     buffer_token_limit: int,
     if_loc_by_seq: Optional[Dict[int, Tuple[str, int]]] = None,
+    if_registry: Optional[IfRegistry] = None,
     remaining_seeds: int = 0,
     emit_items: Optional[List[dict]] = None,
     logger: Optional[Logger] = None,
@@ -1981,6 +1996,8 @@ async def _flush_buffer(
             sem=analyze_sem,
             analyze_tasks=analyze_tasks,
             if_loc_by_seq=if_loc_by_seq,
+            if_registry=if_registry,
+            if_prompt_seqs=prompt_marked_seqs,
             remaining_seeds=int(remaining_seeds),
             emit_items=emit_items,
             logger=logger,
@@ -2042,6 +2059,8 @@ async def _flush_buffer(
                 sem=analyze_sem,
                 analyze_tasks=analyze_tasks,
                 if_loc_by_seq=if_loc_by_seq,
+                if_registry=if_registry,
+                if_prompt_seqs=prompt_marked_seqs,
                 remaining_seeds=int(remaining_seeds),
                 emit_items=emit_items,
                 logger=logger,
@@ -2189,6 +2208,8 @@ async def _flush_buffer(
         sem=analyze_sem,
         analyze_tasks=analyze_tasks,
         if_loc_by_seq=if_loc_by_seq,
+        if_registry=if_registry,
+        if_prompt_seqs=prompt_marked_seqs,
         remaining_seeds=int(remaining_seeds),
         emit_items=emit_items,
         logger=logger,
@@ -2271,6 +2292,7 @@ async def run_pipeline(
     except Exception:
         heartbeat = None
     if_loc_by_seq: Dict[int, Tuple[str, int]] = {}
+    if_registry = IfRegistry(logger=logger)
     try:
         seeds_scanned = int(os.environ.get("WC_SEED_SCANNED_COUNT") or 0)
     except Exception:
@@ -2661,6 +2683,7 @@ async def run_pipeline(
             analyze_tasks=pending_analyze_tasks,
             buffer_token_limit=int(cfg.buffer_token_limit),
             if_loc_by_seq=if_loc_by_seq,
+            if_registry=if_registry,
             remaining_seeds=int(remaining_seeds),
             emit_items=emit_items,
             logger=logger,
@@ -2907,6 +2930,8 @@ async def run_pipeline(
             item = await sections_queue.get()
             if item is done_sentinel:
                 for emit in folder.flush():
+                    if not if_registry.accept(emit):
+                        continue
                     sec = format_section(int(emit.get("seq")), emit.get("lines") or [], mark_seqs=emit.get("mark_seqs"), logger=logger)
                     candidate_sections = list(slot["sections"]) + [sec]
                     candidate_prompt = build_prompt(sections=candidate_sections, separator="====", base_prompt=cfg.base_prompt, logger=logger)
@@ -2932,6 +2957,8 @@ async def run_pipeline(
                 item["mark_seqs"] = [item.get("seq")]
             emits = folder.push(item)
             for emit in emits:
+                if not if_registry.accept(emit):
+                    continue
                 sec = format_section(int(emit.get("seq")), emit.get("lines") or [], mark_seqs=emit.get("mark_seqs"), logger=logger)
                 candidate_sections = list(slot["sections"]) + [sec]
                 candidate_prompt = build_prompt(sections=candidate_sections, separator="====", base_prompt=cfg.base_prompt, logger=logger)
