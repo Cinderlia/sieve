@@ -164,31 +164,116 @@ def merge_round_metas_by_scope(metas: List[dict]) -> List[dict]:
     return out
 
 
-def build_merged_llm_prompt(*, merged_members: List[dict], result_set: str) -> str:
-    try:
-        from llm_utils.prompts.prompt_utils import _DEFAULT_LLM_TAINT_TEMPLATE_TAIL
-    except Exception:
-        _DEFAULT_LLM_TAINT_TEMPLATE_TAIL = None
-    tail = (_DEFAULT_LLM_TAINT_TEMPLATE_TAIL or '').lstrip('\n')
-    items = []
-    has_prop = False
-    for m in merged_members or []:
+def _taint_list_lines(members: List[dict]) -> List[str]:
+    out = []
+    for idx, m in enumerate(members or [], start=1):
         if not isinstance(m, dict):
             continue
         tt = (m.get('tt') or '').strip()
         nm = (m.get('nm') or '').strip()
         if not tt or not nm:
             continue
-        if tt == 'AST_PROP':
-            has_prop = True
-        items.append(f"- {tt} {nm}")
-    head = "You are a code analysis assistant. In the following code, identify all variables and function calls that could affect the values of the following taints:\n"
-    head += "\n".join(items) + "\n"
-    out = head + tail.replace("{result_set}", str(result_set or ""))
-    if has_prop:
-        out += (
-            "\nNote: The code block may contain expanded function scopes, marked with FUNCTION_SCOPE_START and FUNCTION_SCOPE_END."
-            "\nWithin a function scope of a class method, $this refers to the current object itself: $this->x is equivalent to object->x."
-        )
+        out.append(f"TAINT {idx}: {tt} {nm}")
     return out
+
+
+_MERGED_TAIL = (
+    "\nThis is an approximate backward data-flow slice for PHP, merged around several taints. Noise is acceptable: when uncertain, include the item rather than omit it.\n"
+    "Allowed type values: AST_VAR, AST_PROP, AST_DIM, AST_METHOD_CALL, AST_STATIC_CALL, AST_CALL. If the type is unclear, use \"unknown\".\n"
+    "For every TAINT listed above, list variables and function calls that have a data-flow relationship with it (values that flow into it):\n"
+    "- assignments: A = B feeds the taint when the taint is assigned from A;\n"
+    "- arguments and parameters: actual arguments feed formals, return values feed the call site;\n"
+    "- aliases and copies, including $this->field and object fields carrying the same value;\n"
+    "- superglobal reads: $_GET, $_POST, $_COOKIE, $_REQUEST, $_SERVER, $_FILES are user input.\n"
+    "Tag each item with \"for_taint\": the 1-based TAINT number it belongs to. If one item affects several taints, emit it once per taint.\n"
+    "Do not report items whose value cannot flow into any listed taint.\n"
+    "The code block may be clipped from a larger program. Identifiers outside the block are unavailable; do not invent them.\n"
+    "Return at most 40 items in total, ordered from the most direct influence to the most indirect.\n"
+    "Each seq must be copied from the beginning of the line that contains the item.\n"
+    "If nothing is found, return an empty array.\n"
+    "Output only JSON, no Markdown or explanation.\n\n"
+    "Code (each line format: seq + source line):\n"
+    "{result_set}\n\n"
+    "Output JSON format:\n"
+    "{\"taints\":[{\"for_taint\":1,\"seq\":51529,\"type\":\"AST_VAR\",\"name\":\"negate\"}]}\n"
+    "If nothing is found: {\"taints\":[]}\n"
+)
+
+
+def build_union_llm_prompt(*, members: List[dict], result_set: str, max_chars: int = 96000) -> Tuple[str, int]:
+    """Build one prompt covering several taints; returns (prompt, number_of_members_used).
+
+    Members that do not fit the character budget are dropped from the tail, so the
+    caller can schedule them in a following call.
+    """
+    cleaned = [m for m in (members or []) if isinstance(m, dict) and (m.get('tt') or '').strip() and (m.get('nm') or '').strip()]
+    if not cleaned:
+        return "", 0
+    used = len(cleaned)
+    while True:
+        head_lines = _taint_list_lines(cleaned[:used])
+        head = (
+            "You are a code analysis assistant. The code below is a merged approximate slice around several taints.\n"
+            + "\n".join(head_lines)
+            + "\n"
+        )
+        prompt = head + _MERGED_TAIL.replace("{result_set}", str(result_set or ""))
+        if len(prompt) <= max(8000, int(max_chars)) or used <= 1:
+            return prompt, used
+        used -= 1
+
+
+def build_merged_llm_prompt(*, merged_members: List[dict], result_set: str, max_chars: int = 96000) -> str:
+    members = [m for m in (merged_members or []) if isinstance(m, dict)]
+    prompt, _ = build_union_llm_prompt(members=members, result_set=result_set, max_chars=max_chars)
+    if prompt:
+        return prompt
+    head = "You are a code analysis assistant. The code below is a merged approximate slice around several taints.\n"
+    return head + _MERGED_TAIL.replace("{result_set}", str(result_set or ""))
+
+
+def merge_round_metas_by_overlap(metas: List[dict]) -> List[List[dict]]:
+    """Group taint metas whose prompt scopes overlap (same object), for one LLM call per group."""
+    items = [m for m in (metas or []) if isinstance(m, dict)]
+    n = len(items)
+    if n <= 1:
+        return [[m] for m in items]
+    parent = list(range(n))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    sets = []
+    for m in items:
+        try:
+            sets.append(set(int(x) for x in (m.get('scope_only_seqs') or ())))
+        except Exception:
+            sets.append(set())
+    same_obj = [(m.get('this_obj') or '').strip() for m in items]
+    for i in range(n):
+        if not sets[i]:
+            continue
+        for j in range(i + 1, n):
+            if not sets[j] or same_obj[i] != same_obj[j]:
+                continue
+            if sets[i] & sets[j]:
+                union(i, j)
+
+    groups: dict = {}
+    order: List[int] = []
+    for i in range(n):
+        r = find(i)
+        if r not in groups:
+            groups[r] = []
+            order.append(r)
+        groups[r].append(items[i])
+    return [groups[r] for r in order]
 

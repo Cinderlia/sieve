@@ -6,6 +6,7 @@ ask an LLM for additional influencing taints and dataflow edges. Returned items
 are mapped back to CPG nodes and enqueued for further expansion.
 """
 
+import json
 import os
 from typing import Optional, Set, Tuple
 
@@ -658,6 +659,22 @@ def process_taints_llm(initial, ctx):
         max_concurrency = 6
 
     while preA or preB:
+        try:
+            max_rounds = int(ctx.get('symbolic_taint_max_rounds') or 8)
+        except Exception:
+            max_rounds = 8
+        if max_rounds < 1:
+            max_rounds = 1
+        if round_index >= max_rounds:
+            ctx['slice_approximate'] = True
+            if lg is not None:
+                try:
+                    lg.warning('slice_round_cap_reached', round_index=round_index, max_rounds=max_rounds)
+                except Exception:
+                    pass
+            preA = []
+            preB = []
+            break
         ctx['_llm_round_debug'] = []
         active = preA if useA else preB
         if not active:
@@ -688,6 +705,8 @@ def process_taints_llm(initial, ctx):
             try:
                 from llm_utils.scope.scope_opt import (
                     build_merged_llm_prompt,
+                    build_union_llm_prompt,
+                    merge_round_metas_by_overlap,
                     merge_round_metas_by_scope,
                     scope_seqs_from_scope_locs,
                     should_skip_llm_for_child_scope,
@@ -801,6 +820,20 @@ def process_taints_llm(initial, ctx):
                 taint_name=nm,
                 result_set=block,
             )
+            try:
+                cap_chars = int(ctx.get('symbolic_slice_prompt_chars') or 96000)
+            except Exception:
+                cap_chars = 96000
+            if cap_chars > 0 and len(prompt) > cap_chars:
+                cut_at = prompt.rfind('\n', 0, cap_chars)
+                if cut_at < cap_chars // 2:
+                    cut_at = cap_chars
+                prompt = prompt[:cut_at] + "\n\n[NOTE] The code block was truncated to fit the prompt budget; later parts are omitted.\n"
+                if lg is not None:
+                    try:
+                        lg.warning('slice_prompt_truncated', taint_type=tt, taint_name=nm, cap_chars=cap_chars)
+                    except Exception:
+                        pass
 
             prompt_scope_set = (
                 _prompt_body_scope_set(
@@ -931,6 +964,74 @@ def process_taints_llm(initial, ctx):
                     round_metas = pack_small_scopes_into_composites(round_metas, small_scope_max=30, max_prompt_seqs=100)
                 except Exception:
                     pass
+
+            if enable_scope_opt:
+                max_prompt_chars = 96000
+                try:
+                    v = ctx.get('symbolic_slice_prompt_chars')
+                    if v is not None:
+                        max_prompt_chars = max(8000, int(v))
+                except Exception:
+                    max_prompt_chars = 96000
+                try:
+                    overlap_groups = merge_round_metas_by_overlap(round_metas)
+                except Exception:
+                    overlap_groups = [[m] for m in round_metas]
+                grouped_metas = []
+                for grp in overlap_groups:
+                    if len(grp) <= 1:
+                        grouped_metas.append(grp[0])
+                        continue
+                    try:
+                        locs_union = []
+                        for m in grp:
+                            locs_union = _merge_prompt_locs(locs_union, m.get('locs') or [])
+                        prefer = 'backward'
+                        if any((m.get('tt') or '') in ('AST_METHOD_CALL', 'AST_CALL', 'AST_STATIC_CALL') for m in grp):
+                            prefer = 'forward'
+                        block = locs_to_seq_code_block(locs_union, ctx, prefer=prefer)
+                        member_items = [
+                            {'tid': m.get('tid'), 'tseq': m.get('tseq'), 'tt': m.get('tt'), 'nm': m.get('nm')}
+                            for m in grp
+                        ]
+                        prompt, used = build_union_llm_prompt(
+                            members=member_items,
+                            result_set=block,
+                            max_chars=max_prompt_chars,
+                        )
+                        chosen = grp[:used] if used > 0 else grp[:1]
+                        rest = grp[len(chosen):]
+                        rep = dict(chosen[0])
+                        rep['merged_group'] = list(chosen)
+                        rep['locs'] = locs_union
+                        rep['block'] = block
+                        rep['prompt'] = prompt
+                        rep['tt'] = 'merged'
+                        rep['nm'] = 'group(%d)' % len(chosen)
+                        try:
+                            rep['scope_only_seqs'] = frozenset().union(
+                                *[set(m.get('scope_only_seqs') or ()) for m in chosen]
+                            )
+                            rep['prompt_scope_set'] = set().union(
+                                *[set(m.get('prompt_scope_set') or ()) for m in chosen]
+                            )
+                        except Exception:
+                            pass
+                        grouped_metas.append(rep)
+                        grouped_metas.extend(rest)
+                        if lg is not None:
+                            try:
+                                lg.info(
+                                    'llm_scope_overlap_merged',
+                                    members=len(chosen),
+                                    dropped=len(rest),
+                                    prompt_chars=len(prompt or ''),
+                                )
+                            except Exception:
+                                pass
+                    except Exception:
+                        grouped_metas.extend(grp)
+                round_metas = grouped_metas
 
             for meta in round_metas:
                 llm_calls, stop_due_to_max_calls, should_break = _maybe_schedule_llm_call_for_meta(
@@ -1063,9 +1164,9 @@ def process_taints_llm(initial, ctx):
                         break
                     attempts_left -= 1
 
-        for meta in round_metas:
-            stop_due_to_max_calls = _process_llm_round_meta(
-                meta,
+        def _process_one_meta(m):
+            return _process_llm_round_meta(
+                m,
                 ctx=ctx,
                 useA=useA,
                 preA=preA,
@@ -1086,6 +1187,36 @@ def process_taints_llm(initial, ctx):
                 calls_edges_union=calls_edges_union,
                 lg=lg,
             )
+
+        for meta in round_metas:
+            group = meta.get('merged_group')
+            if isinstance(group, list) and group:
+                try:
+                    parsed_all = parse_llm_taint_response(meta.get('resp_txt') or '')
+                except Exception:
+                    parsed_all = {'taints': []}
+                items_all = parsed_all.get('taints') or []
+                for idx, member in enumerate(group):
+                    mine = []
+                    for it in items_all:
+                        if not isinstance(it, dict):
+                            continue
+                        ft = it.get('for_taint')
+                        try:
+                            fti = int(ft) if ft is not None else 0
+                        except Exception:
+                            fti = 0
+                        if fti in (0, idx + 1):
+                            it2 = dict(it)
+                            it2.pop('for_taint', None)
+                            mine.append(it2)
+                    m2 = dict(member)
+                    m2['resp_txt'] = json.dumps({'taints': mine})
+                    stop_due_to_max_calls = _process_one_meta(m2)
+                    if stop_due_to_max_calls:
+                        break
+            else:
+                stop_due_to_max_calls = _process_one_meta(meta)
             if stop_due_to_max_calls:
                 break
 

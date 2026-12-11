@@ -541,31 +541,37 @@ def append_http_input_sections(
     lines.append("")
 
 _DEFAULT_LLM_TAINT_TEMPLATE_TAIL = (
-    ", and output the variable names, variable types, and the line IDs (the ID is the seq at the beginning of each line) in JSON format.\n"
-    "The type field is a guess only, and should be determined based on literal form as much as possible.\n"
-    "Only the following types are allowed: AST_VAR, AST_PROP, AST_DIM, AST_METHOD_CALL, AST_STATIC_CALL, AST_CALL.\n"
-    "List all variables and function calls that can affect the value of {name}, whether directly or indirectly.\n"
-    "Indirect influence via intermediate variables is also possible: A = B; {name} = A;\n"
-    "If the influence is indirect via intermediate variables, place the intermediate variables in intermediates, and place all factors that ultimately affect {name} in taints.\n"
-    "If no new influencing factors are found, you must still output valid JSON and ensure the fields exist.\n"
-    "Must output valid JSON format. Output only JSON, do not output any explanatory text or Markdown.\n\n"
+    ", and output the variable names, variable types, and line IDs in JSON format.\n"
+    "The ID is the seq number at the beginning of each code line.\n"
+    "This is an approximate backward data-flow slice for PHP. Noise is acceptable: when uncertain, include the item rather than omit it.\n"
+    "Allowed type values: AST_VAR, AST_PROP, AST_DIM, AST_METHOD_CALL, AST_STATIC_CALL, AST_CALL. If the type is unclear, use \"unknown\".\n"
+    "List all variables and function calls that have a data-flow relationship with {name}, i.e. values that flow into {name}:\n"
+    "- assignments: A = B feeds {name} when {name} is assigned from A;\n"
+    "- arguments and parameters: actual arguments feed formals, return values feed the call site;\n"
+    "- aliases and copies, including $this->field and object fields carrying the same value;\n"
+    "- superglobal reads: $_GET, $_POST, $_COOKIE, $_REQUEST, $_SERVER, $_FILES are user input.\n"
+    "Do not report items whose value cannot flow into {name} (unrelated output, debug text, unassigned constants).\n"
+    "The code block may be clipped from a larger program. Identifiers outside the block are unavailable; do not invent them.\n"
+    "Return at most 40 items, ordered from the most direct influence to the most indirect.\n"
+    "Each seq must be copied from the beginning of the line that contains the item; when several items share a line, use name to distinguish them.\n"
+    "If no influencing item is found, return an empty array.\n"
+    "Output only JSON, no Markdown or explanation.\n\n"
     "Code (each line format: seq + source line):\n"
     "{result_set}\n\n"
-    "Output JSON format must be:\n"
-    "{\"taints\":[{\"seq\":51529,\"type\":\"AST_VAR\",\"name\":\"negate\"}],\"intermediates\":[{\"seq\":51573,\"type\":\"AST_VAR\",\"name\":\"ret\"}]}\n"
-    "If no new taints are found, output:\n"
-    "{\"taints\":[],\"intermediates\":[]}\n"
+    "Output JSON format:\n"
+    "{\"taints\":[{\"seq\":51529,\"type\":\"AST_VAR\",\"name\":\"negate\"}]}\n"
+    "If nothing is found: {\"taints\":[]}\n"
 )
 
 DEFAULT_LLM_TAINT_TEMPLATE_VAR = (
     "You are a code analysis assistant. In the following code, identify "
-    "all variables and function calls that could affect the value of the {type} variable {name}"
+    "all variables and function calls that could carry data into the {type} variable {name}"
     + _DEFAULT_LLM_TAINT_TEMPLATE_TAIL
 )
 
 DEFAULT_LLM_TAINT_TEMPLATE_FUNC = (
     "You are a code analysis assistant. In the following code, identify "
-    "all variables and function calls that could affect the return value of the {type} function {name}"
+    "all variables and function calls that could carry data into the return value of the {type} function {name}"
     + _DEFAULT_LLM_TAINT_TEMPLATE_TAIL
 )
 

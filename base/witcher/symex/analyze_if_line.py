@@ -4137,7 +4137,21 @@ def _parse_retry_counts_from_config(cfg_raw: dict) -> dict:
         bi = int(b) if b is not None else 1
     except Exception:
         bi = 1
-    return {'llm_json_retry_attempts': max(1, ai), 'symbolic_prompt_retry_attempts': max(0, bi), 'retry_on_db_empty': bool(sec.get('retry_on_db_empty', False))}
+    try:
+        mr = int(sec.get('symbolic_taint_max_rounds')) if sec.get('symbolic_taint_max_rounds') is not None else 8
+    except Exception:
+        mr = 8
+    try:
+        sc = int(sec.get('symbolic_slice_prompt_chars')) if sec.get('symbolic_slice_prompt_chars') is not None else 96000
+    except Exception:
+        sc = 96000
+    return {
+        'llm_json_retry_attempts': max(1, ai),
+        'symbolic_prompt_retry_attempts': max(0, bi),
+        'retry_on_db_empty': bool(sec.get('retry_on_db_empty', False)),
+        'symbolic_taint_max_rounds': min(16, max(1, mr)),
+        'symbolic_slice_prompt_chars': max(8000, sc),
+    }
 
 def _extract_json_text(text: str) -> Optional[str]:
     if not isinstance(text, str):
@@ -4515,6 +4529,8 @@ def _run_analyze_once(
         'llm_temperature': llm_temperature,
         'llm_scope_debug': bool(debug_mode),
         'llm_json_retry_attempts': int(retry_cfg.get('llm_json_retry_attempts') or 3),
+        'symbolic_taint_max_rounds': int(retry_cfg.get('symbolic_taint_max_rounds') or 8),
+        'symbolic_slice_prompt_chars': int(retry_cfg.get('symbolic_slice_prompt_chars') or 96000),
         'debug': {},
         'logger': logger,
         'test_dir': run_dir,
