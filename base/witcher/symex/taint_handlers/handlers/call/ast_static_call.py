@@ -12,7 +12,7 @@ def process(taint, ctx):
 
     calls_edges = ctx.get('calls_edges_union')
     if calls_edges is None:
-        calls_edges = ast_method_call.read_calls_edges(os.getcwd())
+        calls_edges = ast_method_call.read_calls_edges(ast_method_call.runtime_base_from_ctx(ctx))
         ctx['calls_edges_union'] = calls_edges
     if not (calls_edges.get(call_id) or []):
         return []

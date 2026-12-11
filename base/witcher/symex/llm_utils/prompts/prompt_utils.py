@@ -33,9 +33,44 @@ _CHARS_PER_TOKEN = 4
 # line list keyed by (path, mtime, size) and evict wholesale when it grows.
 _SOURCE_LINES_CACHE: Dict[Tuple[str, int, int], List[str]] = {}
 _SOURCE_LINES_CACHE_MAX = 64
+# S100: trace paths are normalized to lower case, but the Linux source tree
+# keeps the original casing (e.g. `dvwaPage.inc.php`), so a direct stat misses
+# and the prompt ends up with an empty code block. Resolve each component by
+# case-insensitive lookup once and cache the result.
+_SOURCE_PATH_CACHE: Dict[str, str] = {}
+
+
+def _resolve_existing_source_path(path: str) -> str:
+    if not path or os.path.exists(path):
+        return path
+    hit = _SOURCE_PATH_CACHE.get(path)
+    if hit:
+        return hit
+    parts = [p for p in path.replace('\\', '/').split('/') if p]
+    cur = '/'
+    for part in parts:
+        cand = os.path.join(cur, part)
+        try:
+            if os.path.exists(cand):
+                cur = cand
+                continue
+            low = part.lower()
+            nxt = None
+            for name in os.listdir(cur):
+                if name.lower() == low:
+                    nxt = os.path.join(cur, name)
+                    break
+        except Exception:
+            return path
+        if nxt is None:
+            return path
+        cur = nxt
+    _SOURCE_PATH_CACHE[path] = cur
+    return cur
 
 
 def _source_lines_cached(path: str) -> Optional[List[str]]:
+    path = _resolve_existing_source_path(path)
     try:
         st = os.stat(path)
         key = (path, int(st.st_mtime), int(st.st_size))
@@ -934,6 +969,132 @@ def _filter_prompt_locs(locs, ctx):
     return out
 
 
+def _slice_region(seq, ref_seq, frames):
+    """Classify a slice locator into a prompt region (S97).
+
+    `seq < taint` records executed in an include frame are include-time
+    globals; early records in the caller chain are call-site arguments; the
+    taint frame body covers the rest of the innermost frame (before and after
+    the taint); later records outside it are post-taint.
+    """
+    if frames is None or ref_seq is None or seq is None:
+        return None
+    try:
+        from branch_selector.trace.trace_frames import innermost_frame
+
+        ref = int(ref_seq)
+        s = int(seq)
+        inner = innermost_frame(frames, ref)
+        own = innermost_frame(frames, s)
+    except Exception:
+        return None
+    if inner is None or own is None:
+        return 'globals' if s < ref else 'after'
+    if own.get('id') == inner.get('id'):
+        return 'body'
+    if s < ref:
+        if (own.get('kind') or '').strip() == 'include':
+            return 'globals'
+        return 'caller_args'
+    cur = own
+    guard = 0
+    while cur is not None and guard < 256:
+        if cur.get('id') == inner.get('id'):
+            return 'body'
+        parent = cur.get('parent')
+        if parent is None or parent < 0:
+            break
+        try:
+            cur = frames['frames'][int(parent)]
+        except Exception:
+            break
+        guard += 1
+    return 'after'
+
+
+def _slice_section_header(name, frames=None, ref_seq=None):
+    """Header line for one prompt region (S97)."""
+    if name == 'body':
+        label = 'FUNCTION BODY'
+        try:
+            from branch_selector.trace.trace_frames import innermost_frame
+
+            fr = innermost_frame(frames, int(ref_seq)) if ref_seq is not None else None
+            if fr:
+                nm = (fr.get('func') or '').strip()
+                if not nm and fr.get('site_path'):
+                    nm = '%s:%s' % (fr.get('site_path'), fr.get('site_line'))
+                if nm:
+                    label = '%s - %s' % (label, nm)
+        except Exception:
+            pass
+        return '## ' + label
+    return {
+        'globals': '## INCLUDE-TIME GLOBALS (before taint)',
+        'caller_args': '## CALLER ARGS (call site)',
+        'after': '## AFTER TAINT (post-return)',
+        'other': '## OTHER LOCATIONS',
+    }.get(name, '## ' + str(name).upper())
+
+
+def fold_slice_block_sections(block, limit_chars):
+    """Fold low-priority sections of a rendered slice block to fit a budget (S98).
+
+    Order: include-time globals, post-taint, caller arguments, then the taint
+    frame body. Each folded section keeps its first and last lines so the taint
+    line and the section boundaries survive.
+    """
+    if not block:
+        return block
+    try:
+        limit = int(limit_chars)
+    except Exception:
+        return block
+    if limit <= 0 or len(block) <= limit:
+        return block
+    groups = []
+    for ln in block.splitlines():
+        if ln.startswith('## '):
+            groups.append([ln, []])
+        elif groups:
+            groups[-1][1].append(ln)
+        else:
+            groups.append(['', [ln]])
+
+    def _size():
+        n = 0
+        for header, body in groups:
+            n += len(header) + 1
+            for ln in body:
+                n += len(ln) + 1
+        return n
+
+    def _fold(body, keep):
+        body[:] = [ln for ln in body if not (ln.startswith('... (') and 'lines omitted' in ln)]
+        if len(body) <= keep * 2 + 1:
+            return False
+        omitted = len(body) - keep * 2
+        body[:] = body[:keep] + ['... (%d lines omitted) ...' % omitted] + body[-keep:]
+        return True
+
+    def _join():
+        out = []
+        for header, body in groups:
+            if header:
+                out.append(header)
+            out.extend(body)
+        return '\n'.join(out)
+
+    order = ('INCLUDE-TIME GLOBALS', 'AFTER TAINT', 'CALLER ARGS', 'FUNCTION BODY')
+    for keep in (3, 1):
+        for key in order:
+            for header, body in groups:
+                if key in header and _fold(body, keep):
+                    if _size() <= limit:
+                        return _join()
+    return _join()
+
+
 def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
     """Convert a list of locators into a sorted `seq + source_line` code block string."""
     scope_root = (ctx.get('scope_root') if isinstance(ctx, dict) else None) or '/app'
@@ -967,6 +1128,8 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
         if not loc:
             continue
         loc_key = loc.get('loc') if isinstance(loc, dict) else loc
+        if not isinstance(loc_key, str):
+            loc_key = None
         if not loc_key:
             pr = loc_to_path_line(loc)
             if pr:
@@ -1004,13 +1167,24 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
     preamble_lines.sort(key=lambda x: (x[0], x[1], x[2]))
     preamble_out = [s for _, _, _, s in preamble_lines]
 
-    out_lines = []
+    frames = None
+    if isinstance(ctx, dict):
+        try:
+            from branch_selector.trace.trace_frames import get_trace_frames
+
+            tp = (ctx.get('trace_path') or '').strip()
+            frames = get_trace_frames(tp) if tp else None
+        except Exception:
+            frames = None
+    buckets = {'globals': [], 'caller_args': [], 'body': [], 'after': [], 'other': []}
     j = 0
     seen_loc = set()
     for loc in locs or []:
         if not loc:
             continue
         loc_key = loc.get('loc') if isinstance(loc, dict) else loc
+        if not isinstance(loc_key, str):
+            loc_key = None
         if not loc_key:
             pr = loc_to_path_line(loc)
             if pr:
@@ -1037,20 +1211,30 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
         code = _source_line_cached(fs, ln)
         if not code:
             continue
+        region = _slice_region(seq, ref_seq, frames) or 'other'
+        bucket = buckets.get(region)
+        if bucket is None:
+            bucket = buckets['other']
         if loc_key in starts:
-            out_lines.append((int(seq), 0, j, f"{seq} // FUNCTION_SCOPE_START"))
+            bucket.append((int(seq), 0, j, f"{seq} // FUNCTION_SCOPE_START"))
             j += 1
-        out_lines.append((int(seq), 1, j, f"{seq} {code}"))
+        bucket.append((int(seq), 1, j, f"{seq} {code}"))
         j += 1
         if loc_key in ends:
-            out_lines.append((int(seq), 2, j, f"{seq} // FUNCTION_SCOPE_END"))
+            bucket.append((int(seq), 2, j, f"{seq} // FUNCTION_SCOPE_END"))
             j += 1
-    out_lines.sort(key=lambda x: (x[0], x[1], x[2]))
-    rest = [s for _, _, _, s in out_lines]
+    rest = []
+    for name in ('globals', 'caller_args', 'body', 'after', 'other'):
+        rows = buckets.get(name) or []
+        if not rows:
+            continue
+        rows.sort(key=lambda x: (x[0], x[1], x[2]))
+        rest.append(_slice_section_header(name, frames, ref_seq))
+        rest.extend([s for _, _, _, s in rows])
     if preamble_out and rest:
-        lines = list(preamble_out) + [''] + rest
+        lines = ['## INCLUDE-TIME GLOBALS (taint scope preamble)'] + list(preamble_out) + [''] + rest
     elif preamble_out:
-        lines = list(preamble_out)
+        lines = ['## INCLUDE-TIME GLOBALS (taint scope preamble)'] + list(preamble_out)
     else:
         lines = rest
     return '\n'.join(_cap_slice_lines(lines))

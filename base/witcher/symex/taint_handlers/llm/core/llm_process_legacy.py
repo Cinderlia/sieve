@@ -85,7 +85,7 @@ def _ensure_calls_edges_union(ctx: dict) -> dict:
         try:
             from taint_handlers.handlers.call import ast_method_call
 
-            calls_edges_union = ast_method_call.read_calls_edges(os.getcwd())
+            calls_edges_union = ast_method_call.read_calls_edges(ast_method_call.runtime_base_from_ctx(ctx))
         except Exception:
             calls_edges_union = {}
         ctx['calls_edges_union'] = calls_edges_union
@@ -151,6 +151,29 @@ def _merge_prompt_locs(locs: list, extra_locs: list) -> list:
             seen_loc.add(x)
         combined.append(x)
     return combined
+
+
+def _merged_group_result_set(meta: dict, merged_members: list, ctx: dict, *,
+                             locs_to_seq_code_block, merge_prompt_locs) -> Tuple[list, str, str]:
+    """Union the member scopes of a scope-merged group into one code block (S95).
+
+    The TODO rule is: merged group scope = original taint scope unioned with
+    each member's scope. Merging by scope used to keep only the
+    representative's own block, which dropped the original taint's preamble
+    scope and the members' call sites.
+    """
+    members = [meta] + [m for m in (merged_members or []) if isinstance(m, dict)]
+    locs_union = list(meta.get('locs') or [])
+    for m in members[1:]:
+        locs_union = merge_prompt_locs(locs_union, m.get('locs') or [])
+    prefer = 'backward'
+    if any((m.get('tt') or '') in ('AST_METHOD_CALL', 'AST_CALL', 'AST_STATIC_CALL') for m in members):
+        prefer = 'forward'
+    try:
+        block = locs_to_seq_code_block(locs_union, ctx, prefer=prefer)
+    except Exception:
+        block = ''
+    return locs_union, block, prefer
 
 
 def _compute_this_context(t: dict, *, tseq, ctx: Optional[dict] = None, calls_edges_union: Optional[dict] = None):
@@ -554,6 +577,7 @@ def process_taints_llm(initial, ctx):
     from llm_utils import get_default_client
     from llm_utils.prompts.prompt_utils import (
         DEFAULT_LLM_TAINT_TEMPLATE,
+        fold_slice_block_sections,
         locs_to_scope_seqs,
         locs_to_seq_code_block,
         render_llm_taint_prompt,
@@ -825,6 +849,26 @@ def process_taints_llm(initial, ctx):
             except Exception:
                 cap_chars = 96000
             if cap_chars > 0 and len(prompt) > cap_chars:
+                try:
+                    fold_budget = max(2000, cap_chars - (len(prompt) - len(block or '')))
+                    folded = fold_slice_block_sections(block, fold_budget)
+                    if folded and folded != block:
+                        block = folded
+                        prompt = render_llm_taint_prompt(
+                            template=(prompt_template or DEFAULT_LLM_TAINT_TEMPLATE),
+                            taint_type=tt,
+                            taint_name=nm,
+                            result_set=block,
+                        )
+                        if lg is not None:
+                            try:
+                                lg.info('slice_prompt_trimmed', taint_type=tt, taint_name=nm,
+                                        block_chars=len(block), cap_chars=cap_chars)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            if cap_chars > 0 and len(prompt) > cap_chars:
                 cut_at = prompt.rfind('\n', 0, cap_chars)
                 if cut_at < cap_chars // 2:
                     cut_at = cap_chars
@@ -953,10 +997,41 @@ def process_taints_llm(initial, ctx):
                     if not (isinstance(merged_members, list) and merged_members):
                         continue
                     try:
+                        locs_union, block_m, prefer_m = _merged_group_result_set(
+                            meta,
+                            merged_members,
+                            ctx,
+                            locs_to_seq_code_block=locs_to_seq_code_block,
+                            merge_prompt_locs=_merge_prompt_locs,
+                        )
+                        if block_m:
+                            meta['locs'] = locs_union
+                            meta['block'] = block_m
+                        members_all = [meta] + [m for m in merged_members if isinstance(m, dict)]
+                        try:
+                            meta['scope_only_seqs'] = frozenset().union(
+                                *[set(m.get('scope_only_seqs') or ()) for m in members_all]
+                            )
+                            meta['prompt_scope_set'] = set().union(
+                                *[set(m.get('prompt_scope_set') or ()) for m in members_all]
+                            )
+                        except Exception:
+                            pass
                         meta['prompt'] = build_merged_llm_prompt(
                             merged_members=merged_members,
                             result_set=meta.get('block') or '',
                         )
+                        if lg is not None:
+                            try:
+                                lg.info(
+                                    'llm_scope_merged_prompt',
+                                    members=len(merged_members) + 1,
+                                    prefer=prefer_m,
+                                    locs_count=len(meta.get('locs') or []),
+                                    block_lines=len((meta.get('block') or '').splitlines()),
+                                )
+                            except Exception:
+                                pass
                     except Exception:
                         pass
             if pack_small_scopes_into_composites is not None:

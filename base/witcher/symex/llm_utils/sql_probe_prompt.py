@@ -62,18 +62,40 @@ def _slice_loc_keys(result_set):
     return keys
 
 
+def _runtime_root(run_dir):
+    """Nearest ancestor that owns the ``sql_probe`` directory (the symex runtime)."""
+    cur = os.path.abspath(str(run_dir))
+    while True:
+        if os.path.isdir(os.path.join(cur, "sql_probe")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.dirname(os.path.dirname(os.path.abspath(str(run_dir))))
+
+
 def _probe_id(run_dir):
-    for cand in (
-        os.path.join(run_dir, "input", "probe_id.txt"),
-        os.path.join(run_dir, "probe_id.txt"),
-    ):
-        try:
-            with open(cand, "r", encoding="utf-8", errors="replace") as f:
-                probe_id = (f.read() or "").strip()
-        except Exception:
-            probe_id = ""
-        if probe_id:
-            return probe_id
+    stop = _runtime_root(run_dir)
+    cur = os.path.abspath(str(run_dir))
+    while True:
+        for cand in (
+            os.path.join(cur, "input", "probe_id.txt"),
+            os.path.join(cur, "probe_id.txt"),
+        ):
+            try:
+                with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                    probe_id = (f.read() or "").strip()
+            except Exception:
+                probe_id = ""
+            if probe_id:
+                return probe_id
+        if cur == stop:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
     return ""
 
 
@@ -81,7 +103,7 @@ def _result_files(run_dir):
     probe_id = _probe_id(run_dir)
     if not probe_id:
         return []
-    runtime_root = os.path.dirname(os.path.dirname(run_dir))
+    runtime_root = _runtime_root(run_dir)
     bases = (
         os.path.join(runtime_root, "sql_probe", probe_id),
         os.path.join("/tmp/tia-probes", probe_id),
@@ -105,7 +127,42 @@ def _iter_queries(run_dir):
                 yield q
 
 
+def _call_frames(query):
+    """Structured frames from the extension (``schema_version >= 2``), or None."""
+    frames = query.get("call_frames")
+    if not isinstance(frames, list):
+        return None
+    out = []
+    for fr in frames:
+        if not isinstance(fr, dict):
+            continue
+        path = fr.get("file")
+        line = fr.get("line")
+        try:
+            line = int(line)
+        except (TypeError, ValueError):
+            continue
+        if not path or line <= 0:
+            continue
+        try:
+            start = int(fr.get("func_start_line") or 0)
+            end = int(fr.get("func_end_line") or 0)
+        except (TypeError, ValueError):
+            start, end = 0, 0
+        out.append({
+            "loc": (_norm_path(path), line),
+            "function": str(fr.get("function") or ""),
+            "class": str(fr.get("class") or ""),
+            "start": start,
+            "end": end,
+        })
+    return out
+
+
 def _stack_locs(query):
+    frames = _call_frames(query)
+    if frames is not None:
+        return [fr["loc"] for fr in frames]
     out = []
     for part in str(query.get("call_stack") or "").split("|"):
         parsed = _parse_loc(part.strip())
@@ -128,6 +185,28 @@ def _format_rows(query):
     if len(rows) > _MAX_ROWS:
         out.append("      ... (%d more rows)" % (len(rows) - _MAX_ROWS))
     return out
+
+
+def _strict_miss_debug_path(run_dir):
+    return os.path.join(_runtime_root(run_dir), "sql_probe", "strict_miss_debug.jsonl")
+
+
+def _record_strict_miss(run_dir, entry):
+    """Best-effort JSONL log of captured queries whose stack misses the slice.
+
+    Shadow statistics only: nothing here is added to the prompt.  The point is
+    to observe whether strict call-stack matching really drops taint-relevant
+    queries, instead of widening the match and trading precision for it.
+    """
+    path = _strict_miss_debug_path(run_dir)
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 4 * 1024 * 1024:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _format_query(query, kept_stack, index):
@@ -155,12 +234,36 @@ def build_sql_probe_block(run_dir, result_set, *, max_chars=_MAX_CHARS, max_quer
     keys = _slice_loc_keys(result_set)
     if not keys:
         return ""
+    run_dir = os.path.abspath(str(run_dir))
+    probe_id = _probe_id(run_dir)
     seen = set()
     rendered = []
-    for query in _iter_queries(os.path.abspath(str(run_dir))):
-        stack = _stack_locs(query)
+    for query in _iter_queries(run_dir):
+        frames = _call_frames(query)
+        if frames is not None:
+            stack = [fr["loc"] for fr in frames]
+        else:
+            stack = _stack_locs(query)
         kept_stack = [loc for loc in stack if loc in keys]
         if not kept_stack:
+            # Shadow statistics: the strict rule drops this query for this seq.
+            # Record it (debug only) to measure real misses across applications
+            # instead of widening the match and trading precision for it.
+            if frames is not None:
+                raw_site = query.get("call_site")
+                if not isinstance(raw_site, dict):
+                    raw_site = {"file": frames[0]["loc"][0], "line": frames[0]["loc"][1]} if frames else None
+                _record_strict_miss(run_dir, {
+                    "run_dir": run_dir,
+                    "probe_id": probe_id,
+                    "call_site": raw_site,
+                    "frames_count": len(frames),
+                    "frames": ["%s:%d %s" % (fr["loc"][0], fr["loc"][1], fr["function"])
+                               for fr in frames],
+                    "slice_loc_count": len(keys),
+                    "sql": str(query.get("sql") or "").strip()[:_MAX_SQL_CHARS],
+                    "kind": query.get("kind"),
+                })
             continue
         sql = str(query.get("sql") or "").strip()
         if not sql or sql in seen:

@@ -270,6 +270,27 @@ def convert_param_based_taint_to_call_arg_taint(taint, call_param_arg_info):
         dbg['src_name'] = (taint.get('name') or '').strip()
     return repl, dbg
 
+def runtime_base_from_ctx(ctx):
+    """Resolve the symex runtime root that holds `config.json` and the edges.
+
+    Analysis workers run with `cwd=<runtime>/runs/<run>`, where `config.json`
+    does not exist, so reading the edges from `os.getcwd()` silently yields an
+    empty table. Derive the root from the trace path instead, which is always
+    `<runtime>/runs/<run>/input/trace.log`.
+    """
+    if isinstance(ctx, dict):
+        tp = (ctx.get('trace_path') or '').strip()
+        if tp:
+            probe = os.path.dirname(os.path.abspath(tp))
+            for _ in range(8):
+                if os.path.exists(os.path.join(probe, 'config.json')):
+                    return probe
+                parent = os.path.dirname(probe)
+                if parent == probe:
+                    break
+                probe = parent
+    return os.getcwd()
+
 def read_calls_edges(base):
     """Read and union `CALLS` edges from `cpg_edges.csv` and `trace_edges.csv`."""
     base = (base or '').strip()
@@ -492,9 +513,10 @@ def _trace_frames_for_ctx(ctx):
     trace_path = (ctx.get('trace_path') or '').strip()
     if not trace_path:
         try:
+            base = runtime_base_from_ctx(ctx)
             cfg = load_app_config(
-                config_path=os.path.join(os.path.abspath(os.getcwd()), 'config.json'),
-                base_dir=os.getcwd(),
+                config_path=os.path.join(os.path.abspath(base), 'config.json'),
+                base_dir=base,
             )
             trace_path = cfg.find_input_file('trace.log') or ''
         except Exception:
@@ -959,13 +981,19 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
 
     calls_edges = ctx.get('calls_edges_union')
     if calls_edges is None:
-        calls_edges = read_calls_edges(os.getcwd())
+        edge_base = runtime_base_from_ctx(ctx)
+        calls_edges = read_calls_edges(edge_base)
         ctx['calls_edges_union'] = calls_edges
+        lg_edge = ctx.get('logger') if isinstance(ctx, dict) else None
+        if lg_edge is not None and not calls_edges and not ctx.get('_calls_edges_warned'):
+            lg_edge.warning('calls_edges_not_found', base=edge_base, run_cwd=os.getcwd())
+            ctx['_calls_edges_warned'] = True
     cand_defs = list(calls_edges.get(call_id_i) or [])
     if not cand_defs:
         return None
 
-    cfg = load_app_config(config_path=os.path.join(os.path.abspath(os.getcwd()), 'config.json'), base_dir=os.getcwd())
+    base = runtime_base_from_ctx(ctx)
+    cfg = load_app_config(config_path=os.path.join(os.path.abspath(base), 'config.json'), base_dir=base)
     trace_path = (ctx.get('trace_path') if isinstance(ctx, dict) else None) or cfg.find_input_file('trace.log')
     # S45: the trace frame tree decides which dynamic callee instance this call
     # reaches (recursion / loops / nested same-site calls); the AST funcid
@@ -1344,8 +1372,7 @@ def process_call_like(taint, ctx, *, debug_key: str = 'ast_method_call'):
                 existing.add(k)
                 out.append(m)
 
-    base = os.getcwd()
-    trace_path = os.path.join(base, 'trace.log')
+    base = runtime_base_from_ctx(ctx)
     call_id = taint.get('id')
     call_seq = taint.get('seq')
     if call_id is None or call_seq is None:

@@ -84,7 +84,7 @@ def _ensure_calls_edges_union(ctx: dict) -> dict:
         try:
             from taint_handlers.handlers.call import ast_method_call
 
-            calls_edges_union = ast_method_call.read_calls_edges(os.getcwd())
+            calls_edges_union = ast_method_call.read_calls_edges(ast_method_call.runtime_base_from_ctx(ctx))
         except Exception:
             calls_edges_union = {}
         ctx['calls_edges_union'] = calls_edges_union
