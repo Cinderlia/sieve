@@ -148,11 +148,10 @@ def format_section(seq: int, lines: List[Dict], mark_seqs: Optional[Iterable[int
             code_lines.append("# branch (seq %d)" % msi)
     for it in case_entries:
         code = (it.get("code") or "").strip()
-        s = it.get("seq")
-        try:
-            code_lines.append("# case (seq %d): %s" % (int(s), code))
-        except Exception:
-            code_lines.append("# case: %s" % code)
+        if re.match(r"^(case\b|default\b)", code, re.IGNORECASE):
+            code_lines.append("# " + code)
+        else:
+            code_lines.append("# case: " + code)
     guard_header = False
     for it in ordered:
         code = (it.get("code") or "").strip()

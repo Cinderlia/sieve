@@ -285,6 +285,8 @@ def _switch_case_entries(
     trace_index_records: List[dict],
     reader,
     max_items: int = 12,
+    logger=None,
+    fallback_path: str = "",
 ) -> List[dict]:
     """Render switch case labels as pseudo section lines."""
     out: List[dict] = []
@@ -294,19 +296,43 @@ def _switch_case_entries(
             parent_path = str(top_id_to_file.get(int(sid)) or "")
         except Exception:
             parent_path = ""
-        for cid in children_of.get(int(sid)) or []:
+        pending = [int(sid)]
+        depth = 0
+        case_ids = []
+        debug_levels = []
+        while pending and depth <= 3:
+            nxt = []
+            level_types = []
+            for nid in pending:
+                for cid in children_of.get(int(nid)) or []:
+                    node = (nodes or {}).get(int(cid)) or {}
+                    level_types.append((int(cid), node.get("type")))
+                    if (node.get("type") or "") == "AST_SWITCH_CASE":
+                        case_ids.append(int(cid))
+                    else:
+                        nxt.append(int(cid))
+            debug_levels.append(level_types[:8])
+            pending = nxt
+            depth += 1
+        for cid in case_ids:
             node = (nodes or {}).get(int(cid)) or {}
-            if (node.get("type") or "") != "AST_SWITCH_CASE":
-                continue
             code = " ".join(str(node.get("code") or "").split())[:160]
             if not code:
-                path = str(top_id_to_file.get(int(cid)) or parent_path)
+                path = str(top_id_to_file.get(int(cid)) or parent_path or fallback_path or "")
                 line = node.get("lineno")
                 if path and line:
                     try:
                         code = " ".join((reader.get_line(path, int(line)) or "").split())[:160]
                     except Exception:
                         code = ""
+            if not code:
+                parts = []
+                for kid in (children_of.get(int(cid)) or [])[:2]:
+                    kval = str(((nodes or {}).get(int(kid)) or {}).get("code") or "").strip()
+                    if kval:
+                        parts.append(kval)
+                if parts:
+                    code = ("case " + " ".join(parts))[:160]
             if not code:
                 continue
             seq = None
@@ -321,6 +347,30 @@ def _switch_case_entries(
             out.append({"seq": seq, "code": code, "kind": "switch_case"})
             if len(out) >= int(max_items):
                 return out
+    if logger is not None:
+        try:
+            first = None
+            if switch_ids:
+                kids = children_of.get(int(switch_ids[0])) or []
+                first = [
+                    {
+                        "id": int(k),
+                        "type": ((nodes or {}).get(int(k)) or {}).get("type"),
+                        "line": ((nodes or {}).get(int(k)) or {}).get("lineno"),
+                    }
+                    for k in kids[:6]
+                ]
+            logger.info(
+                "if_switch_cases_built",
+                switch_ids=list(switch_ids or []),
+                first_children=first,
+                levels=debug_levels,
+                cases=len(out),
+                children_known=bool(children_of),
+                nodes_known=bool(nodes),
+            )
+        except Exception as exc:
+            logger.info("if_switch_cases_built_error", error=str(exc))
     return out
 
 
@@ -594,6 +644,8 @@ def iter_combined_sections(
                             top_id_to_file=top_id_to_file,
                             trace_index_records=trace_index_records,
                             reader=reader,
+                            logger=logger,
+                            fallback_path=str(rec.get("path") or ""),
                         )
                     sig = _build_sig(lines)
                     yielded_if.add(int(min_seq))
