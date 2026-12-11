@@ -46,7 +46,7 @@ from llm_utils.prompts.cmd_symbolic_prompt import generate_symbolic_execution_pr
 from llm_utils.prompts.prompt_utils import map_result_set_to_source_lines, _DEFAULT_LLM_TAINT_TEMPLATE_TAIL
 from llm_utils.solution_markers import DELETE_KEY_SENTINEL, is_delete_sentinel
 from llm_utils.session_validator import validate_and_fix_php_session_text
-from llm_utils.sql_probe_prompt import build_sql_probe_block
+from llm_utils.sql_probe_prompt import augment_slice_with_exec_lines, build_sql_probe_block
 from llm_utils.symbolic_runner import (
     build_symbolic_response_example,
     load_symbolic_solution_defaults,
@@ -4638,6 +4638,13 @@ def _run_analyze_once(
             _append_stage_debug(run_dir, "prompt_builder_selected", seq=int(n), builder=getattr(prompt_builder, '__name__', 'unknown'))
             prompt_inputs = dict(prompt_base_inputs) if isinstance(prompt_base_inputs, dict) else {}
             prompt_inputs['__WITCHER_RUN_DIR__'] = run_dir
+            try:
+                _rs_before = len(rs2 or [])
+                rs2 = augment_slice_with_exec_lines(run_dir, rs2, ctx)
+                if len(rs2 or []) > _rs_before:
+                    _append_stage_debug(run_dir, "prompt_sql_exec_line_added", seq=int(n), added=len(rs2) - _rs_before)
+            except Exception as _aug_ex:
+                _append_stage_debug(run_dir, "prompt_sql_exec_line_failed", seq=int(n), error=str(_aug_ex))
             probe_block = ""
             try:
                 probe_block = build_sql_probe_block(run_dir, rs2)
