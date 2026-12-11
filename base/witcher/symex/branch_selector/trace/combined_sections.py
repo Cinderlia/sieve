@@ -23,7 +23,7 @@ from if_branch_coverage import check_if_branch_coverage
 from if_branch_coverage.switch_coverage import check_switch_branch_coverage
 from if_branch_coverage.if_scope import get_if_file_path
 from utils.extractors.if_extract import collect_if_ids_for_record, collect_switch_ids_for_record
-from utils.cpg_utils.graph_mapping import norm_nodes_path, safe_int
+from utils.cpg_utils.graph_mapping import norm_nodes_path, safe_int, resolve_top_id
 from branch_selector.trace.if_pattern_match import SourceLineCache, is_if_line, is_switch_line
 from branch_selector.sql.sql_pattern_match import is_sql_line
 from branch_selector.xss.xss_pattern_match import is_xss_line
@@ -154,6 +154,53 @@ def _branch_call_names(code: str) -> List[str]:
     return out[:4]
 
 
+def _callee_body_locs(callee_id: int, nodes: dict, max_lines: int = 8) -> List[int]:
+    """Pick a few representative lines of a callee body.
+
+    Preference: lines around each return; otherwise last assignments; otherwise a
+    contiguous window from the function start.
+    """
+    fid = int(callee_id)
+    returns: Set[int] = set()
+    assigns: Set[int] = set()
+    for nid, nx in (nodes or {}).items():
+        if not isinstance(nx, dict):
+            continue
+        try:
+            if int(nx.get("funcid") or -1) != fid:
+                continue
+        except Exception:
+            continue
+        t = str(nx.get("type") or "")
+        ln = safe_int(nx.get("lineno"))
+        if ln is None:
+            continue
+        if t == "AST_RETURN":
+            returns.add(ln)
+        elif t == "AST_ASSIGN":
+            assigns.add(ln)
+    picks: List[int] = []
+    if returns:
+        for ln in sorted(returns):
+            for cand in (ln - 2, ln - 1, ln):
+                if cand > 0 and cand not in picks:
+                    picks.append(cand)
+            if len(picks) >= int(max_lines):
+                break
+    elif assigns:
+        for ln in sorted(assigns)[-4:]:
+            if ln > 0 and ln not in picks:
+                picks.append(ln)
+    else:
+        decl = (nodes or {}).get(fid) or {}
+        start = safe_int(decl.get("lineno"))
+        end = safe_int(decl.get("endlineno"))
+        if start is not None:
+            stop = min(end or (start + int(max_lines)), start + int(max_lines) + 1)
+            picks = [ln for ln in range(start + 1, stop) if ln > 0]
+    return picks[: int(max_lines)]
+
+
 def _augment_branch_lines(
     *,
     lines: List[dict],
@@ -165,8 +212,11 @@ def _augment_branch_lines(
     scope_root: str,
     trace_index_path: str,
     windows_root: str,
+    parent_of: Optional[dict] = None,
+    top_id_to_file: Optional[dict] = None,
     max_callee_lines: int = 8,
     max_guard_lines: int = 3,
+    logger=None,
 ) -> List[dict]:
     """Append bounded callee-body and post-branch lines to a branch section."""
     if not isinstance(lines, list) or not lines:
@@ -213,35 +263,36 @@ def _augment_branch_lines(
 
     names = _branch_call_names(anchor.get("code") or "")
     if names:
-        callee_ids: Set[int] = set()
+        remaining = int(max_callee_lines)
+        matched = []
         for nid, nx in (nodes or {}).items():
             if not isinstance(nx, dict):
                 continue
             if (nx.get("type") or "") not in ("AST_FUNC_DECL", "AST_METHOD"):
                 continue
-            if (nx.get("name") or "") in names:
-                try:
-                    callee_ids.add(int(nid))
-                except Exception:
-                    continue
-        if callee_ids:
-            remaining = int(max_callee_lines)
-            for r in (trace_index_records or [])[pos + 1:]:
-                hit = False
-                for nid in r.get("node_ids") or []:
-                    nx = (nodes or {}).get(int(nid)) or {}
-                    try:
-                        if int(nx.get("funcid")) in callee_ids:
-                            hit = True
-                            break
-                    except Exception:
-                        continue
-                if not hit:
-                    continue
-                if _add_extra(str(r.get("path") or ""), r.get("line")):
+            if (nx.get("name") or "") not in names:
+                continue
+            if parent_of and top_id_to_file:
+                top = resolve_top_id(int(nid), parent_of, nodes, top_id_to_file)
+                path = str(top_id_to_file.get(int(top)) or "") if top is not None else ""
+            else:
+                path = str(nx.get("path") or "")
+            if not path:
+                continue
+            body = _callee_body_locs(int(nid), nodes, max_lines=remaining)
+            matched.append({"name": nx.get("name"), "id": int(nid), "path": path, "body": body})
+            for ln in body:
+                if _add_extra(path, ln):
                     remaining -= 1
                     if remaining <= 0:
                         break
+            if remaining <= 0:
+                break
+        if logger is not None:
+            try:
+                logger.info("if_callee_body", seq=int(min_seq), names=names, matched=matched)
+            except Exception:
+                pass
 
     same_path = str(rec.get("path") or "")
     remaining = int(max_guard_lines)
@@ -257,10 +308,15 @@ def _augment_branch_lines(
         return lines
     extra_lines = map_result_set_to_source_lines(
         scope_root,
-        list(extra_locs),
+        [{"path": p, "line": ln} for (p, ln) in list(extra_locs)],
         trace_index_path=trace_index_path,
         windows_root=windows_root,
     )
+    if isinstance(extra_lines, list):
+        extra_lines = sorted(
+            [it for it in extra_lines if isinstance(it, dict)],
+            key=lambda it: int(it.get("line") or 0),
+        )
     out = list(lines)
     for it in extra_lines or []:
         if not isinstance(it, dict):
@@ -635,6 +691,9 @@ def iter_combined_sections(
                         scope_root=scope_root,
                         trace_index_path=trace_index_path,
                         windows_root=windows_root,
+                        parent_of=parent_of,
+                        top_id_to_file=top_id_to_file,
+                        logger=logger,
                     )
                     if switch_ids:
                         lines = list(lines or []) + _switch_case_entries(
