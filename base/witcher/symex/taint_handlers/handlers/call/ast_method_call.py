@@ -932,6 +932,31 @@ def partition_function_scope_for_call(call_id: int, call_seq: int, ctx):
     if not recs or not seq_to_idx:
         return None
 
+    # S96: a call-typed taint flows forward from the call line to the end of
+    # its enclosing frame; nested function bodies are deducted by funcid (the
+    # callee body sits between the call line and its return), includes stay.
+    # No CALLS edge is required, so builtins and calls missing from the CPG
+    # still get a usable scope.
+    try:
+        from ..expr import ast_var
+        forward = ast_var.collect_forward_frame_scope_rows(call_seq_i, ctx)
+    except Exception:
+        forward = None
+    if forward:
+        fwd_rows, fwd_stop = forward
+        cand_defs = list((ctx.get('calls_edges_union') or {}).get(call_id_i) or [])
+        first = fwd_rows[0] if fwd_rows else {}
+        return {
+            'def_id': int(cand_defs[0]) if len(cand_defs) == 1 else None,
+            'def_seq': call_seq_i,
+            'scope': fwd_rows,
+            'scope_start_seq': call_seq_i,
+            'scope_end_seq': fwd_stop.get('frame_end_seq'),
+            'scope_stop_by': fwd_stop.get('stop_by'),
+            'scope_stop_seq': call_seq_i,
+            'call_loc': ('%s:%s' % (first.get('path'), first.get('line'))) if first else None,
+        }
+
     calls_edges = ctx.get('calls_edges_union')
     if calls_edges is None:
         calls_edges = read_calls_edges(os.getcwd())
@@ -1354,12 +1379,12 @@ def process_call_like(taint, ctx, *, debug_key: str = 'ast_method_call'):
         calls_edges = read_calls_edges(base)
         ctx['calls_edges_union'] = calls_edges
     cands = list(calls_edges.get(call_id) or [])
-    if not cands:
-        return early('no_calls_candidates')
-    step['calls_candidates'] = cands
+    # S96: the forward scope needs no CALLS edge, so an unresolved callee
+    # (builtin, CPG miss) still yields the caller-side continuation.
     scope_info = partition_function_scope_for_call(int(call_id), int(call_seq), ctx)
     if not scope_info:
-        return early('partition_scope_failed')
+        return early('no_calls_candidates' if not cands else 'partition_scope_failed')
+    step['calls_candidates'] = cands
     method_id = scope_info.get('def_id')
     method_seq = scope_info.get('def_seq')
     step['picked_method_id'] = method_id

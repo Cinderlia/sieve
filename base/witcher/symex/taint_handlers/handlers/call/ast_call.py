@@ -22,8 +22,6 @@ def process(taint, ctx):
     if calls_edges is None:
         calls_edges = ast_method_call.read_calls_edges(os.getcwd())
         ctx['calls_edges_union'] = calls_edges
-    if not (calls_edges.get(call_id) or []):
-        return []
 
     dbg_ctx = ctx.get('debug')
     backup = None

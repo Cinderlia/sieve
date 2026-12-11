@@ -1065,6 +1065,103 @@ def _collect_frame_scope_records(*, start_idx, funcid, ctx):
     return scope_recs, locs, stop_info
 
 
+def _frame_is_within(frames, fid, target):
+    """True when frame ``fid`` is ``target`` or one of its descendants."""
+    cur = fid
+    guard = 0
+    while cur is not None and guard < 256:
+        try:
+            if int(cur) == int(target):
+                return True
+            cur = _frame_obj(frames, cur).get('parent')
+        except Exception:
+            return False
+        guard += 1
+    return False
+
+
+def collect_forward_frame_scope_rows(start_seq, ctx):
+    """S96: forward (seq-increasing) frame scope for call-typed taints.
+
+    A call produces a value that is observable from the call line until the
+    enclosing dynamic frame ends: start at the call line (kept), walk to the
+    frame end, and deduct nested function bodies by funcid -- the callee body
+    sits between the call line and its return, so only the caller's own
+    statements after the return, includes and the call line itself remain.
+    A same-object ``$this->`` callee is expanded by the caller (this_scope),
+    exactly like the seq-decreasing direction.
+
+    Returns ``(rows, stop_info)`` or ``None`` when no frame tree is usable.
+    """
+    frames = _ctx_trace_frames(ctx)
+    if not frames:
+        return None
+    recs = ctx.get('trace_index_records') or []
+    if not recs or not isinstance(ctx.get('trace_seq_to_index'), dict):
+        return None
+    try:
+        start_seq_i = int(start_seq)
+    except Exception:
+        return None
+    seq_idx = _seq_to_record_index(frames, recs, ctx)
+    start_idx = seq_idx.get(start_seq_i)
+    if start_idx is None:
+        return None
+    frame_id = _innermost_frame_id(frames, start_seq_i)
+    if frame_id is None:
+        return None
+    min_seqs, frames_of = _rec_frame_index(frames, recs, ctx)
+    frame = _frame_obj(frames, frame_id)
+    # The call record itself lives in the caller: when the innermost frame is
+    # the callee (a call frame opened at the call expression), step out to the
+    # caller's frame.  A taint genuinely inside a function body stays there.
+    if (_frame_effective_kind(frames, frame, ctx) == 'call'
+            and not _record_in_function_body(ctx, recs[start_idx], frames, frames_of,
+                                             start_idx, recs, None)):
+        frame_id = frame.get('parent')
+        if frame_id is None:
+            return None
+        frame = _frame_obj(frames, frame_id)
+    from branch_selector.trace.trace_frames import frame_span
+    span = frame_span(frames, frame_id)
+    if not span:
+        return None
+    end_seq = int(span[1])
+    rows = []
+    for i in range(start_idx, len(recs)):
+        ms = min_seqs[i]
+        if ms is None:
+            continue
+        if ms > end_seq:
+            break
+        if not _frame_is_within(frames, frames_of[i], frame_id):
+            continue
+        # Mirror of the backward direction: a nested function body is its own
+        # scope.  Includes keep the included TOPLEVEL funcid and stay.
+        if _record_in_function_body(ctx, recs[i], frames, frames_of, i, recs, frame_id):
+            continue
+        rec = recs[i] or {}
+        p = (rec.get('path') or '').strip()
+        ln = rec.get('line')
+        if not p or ln is None:
+            continue
+        try:
+            ln_i = int(ln)
+        except Exception:
+            continue
+        rows.append({'seq': int(ms), 'path': p, 'line': ln_i})
+    if not rows:
+        return None
+    stop_info = {
+        'stop_by': 'frame_forward',
+        'stop_seq': start_seq_i,
+        'stop_index': start_idx,
+        'frame_kind': _frame_effective_kind(frames, frame, ctx),
+        'frame_end_seq': end_seq,
+    }
+    return rows, stop_info
+
+
 def record_taint_source(taint, ctx):
     """Record the current taint's normalized source string into `ctx['taint_sources']`."""
     if not isinstance(ctx, dict) or not isinstance(taint, dict):
