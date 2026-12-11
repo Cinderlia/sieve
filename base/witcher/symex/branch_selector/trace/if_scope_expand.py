@@ -18,7 +18,7 @@ from utils.extractors.if_extract import norm_trace_path
 from taint_handlers import REGISTRY
 from taint_handlers.llm.core.llm_response import _node_source_str_with_this, _norm_llm_name
 from utils.cpg_utils.graph_mapping import get_string_children
-from llm_utils.prompts.prompt_utils import build_seqs_by_loc
+from llm_utils.prompts.prompt_utils import build_seqs_by_loc, _source_line_cached
 
 
 _ALLOWED_TYPES = {'AST_VAR', 'AST_PROP', 'AST_DIM', 'AST_METHOD_CALL', 'AST_CALL', 'AST_STATIC_CALL', 'AST_PARAM'}
@@ -797,6 +797,23 @@ def _precompute_expand_indices(trace_index_records: List[dict], nodes: dict) -> 
     }
 
 
+def _anchor_source_line(path: str, line: int, scope_root: Optional[str]) -> str:
+    """Return the source text for the anchor line, resolving paths relative to scope_root."""
+    if not path or line is None:
+        return ''
+    cands = [str(path)]
+    if not os.path.isabs(str(path)) and scope_root:
+        cands.append(os.path.join(str(scope_root), str(path).lstrip('/\\')))
+    for cand in cands:
+        try:
+            text = _source_line_cached(cand, line)
+        except Exception:
+            text = ''
+        if text:
+            return text
+    return ''
+
+
 def _expand_one_seq(
     *,
     seq: int,
@@ -813,6 +830,7 @@ def _expand_one_seq(
     nearest_seq_count: int,
     farthest_seq_count: int,
     indices: dict,
+    logger=None,
 ) -> Tuple[Optional[int], Optional[List[int]]]:
     timing_logger = indices.get('timing_logger')
     timing_threshold_us = indices.get('timing_threshold_us')
@@ -868,6 +886,32 @@ def _expand_one_seq(
                     matches=0,
                 )
         return seq_i, list(rel_seqs or []) or [seq_i]
+    if loc is not None:
+        anchor_path = loc[0]
+        anchor_line = loc[1]
+    else:
+        prefix = str(arg).split(' | ', 1)[0]
+        anchor_path = None
+        anchor_line = None
+        if ':' in prefix:
+            p_part, l_part = prefix.rsplit(':', 1)
+            try:
+                anchor_line = int(l_part)
+            except Exception:
+                anchor_line = None
+            anchor_path = p_part
+    if not _anchor_source_line(anchor_path, anchor_line, scope_root):
+        if logger is not None:
+            try:
+                logger.warning(
+                    "section_anchor_missing",
+                    seq=int(seq_i),
+                    path=str(anchor_path or ""),
+                    line=anchor_line,
+                )
+            except Exception:
+                pass
+        return None, []
     if timing_on:
         _t_extract_start = time.perf_counter_ns()
     st = extract_if_elements_fast(arg, seq_i, nodes, children_of, trace_index_records, seq_to_index, parent_of, top_id_to_file)

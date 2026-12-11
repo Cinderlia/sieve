@@ -1728,6 +1728,36 @@ async def _handle_llm_response(
 
 
 # Summary: Flush buffered sections to a prompt, get/simulate an LLM response, and schedule per-seq analysis.
+def _empty_selection_is_valid(payload) -> bool:
+    """True only when the decoded response is a syntactically valid empty selection."""
+    if isinstance(payload, list):
+        return len(payload) == 0
+    if isinstance(payload, dict):
+        list_values = [v for v in payload.values() if isinstance(v, (list, tuple))]
+        if not list_values:
+            return False
+        return all(len(v) == 0 for v in list_values)
+    return False
+
+
+def _sections_snapshot(sections: List[dict]) -> List[dict]:
+    out = []
+    for sec in sections or []:
+        if not isinstance(sec, dict):
+            continue
+        sig = sec.get("sig")
+        try:
+            sig_items = [str(x) for x in (sig or [])]
+        except Exception:
+            sig_items = []
+        out.append({
+            "seq": sec.get("seq"),
+            "mark_seqs": [int(x) for x in (sec.get("mark_seqs") or []) if str(x).isdigit()],
+            "sig": sig_items,
+        })
+    return out
+
+
 async def _flush_buffer(
     *,
     sections: List[dict],
@@ -1819,8 +1849,6 @@ async def _flush_buffer(
                 continue
             if si in sec_marks:
                 ordered.append(int(si))
-        if not ordered:
-            ordered = sorted(sec_marks)
         for xi in ordered:
             if xi in prompt_marked_seen:
                 continue
@@ -1829,48 +1857,6 @@ async def _flush_buffer(
     prompt_marked_set = set(prompt_marked_seqs)
 
     def _normalize_llm_groups(resp_groups):
-        if not resp_groups or not prompt_marked_seqs:
-            return resp_groups or []
-        flat = []
-        for g in resp_groups or []:
-            for x in g or []:
-                try:
-                    flat.append(int(x))
-                except Exception:
-                    continue
-        if not flat:
-            return []
-        max_mark = int(len(prompt_marked_seqs))
-        all_not_marked = all(int(x) not in prompt_marked_set for x in flat)
-        all_in_ordinal_range = all(1 <= int(x) <= max_mark for x in flat)
-        if all_not_marked and all_in_ordinal_range:
-            mapped_groups = []
-            for g in resp_groups or []:
-                out = []
-                seen = set()
-                for x in g or []:
-                    try:
-                        xi = int(x)
-                    except Exception:
-                        continue
-                    if not (1 <= xi <= max_mark):
-                        continue
-                    real = int(prompt_marked_seqs[int(xi) - 1])
-                    if real in seen:
-                        continue
-                    seen.add(real)
-                    out.append(real)
-                if out:
-                    mapped_groups.append(out)
-            if logger is not None:
-                logger.info(
-                    "llm_groups_ordinal_mapped",
-                    prompt_index=int(llm_call_index),
-                    raw_count=int(len(flat)),
-                    mapped_count=int(sum(len(g) for g in mapped_groups)),
-                    prompt_mark_count=int(max_mark),
-                )
-            return mapped_groups
         filtered_groups = []
         for g in resp_groups or []:
             out = []
@@ -1886,18 +1872,14 @@ async def _flush_buffer(
                     seen.add(xi)
                     out.append(int(xi))
                     continue
-                if xi > max_mark:
-                    continue
+                if logger is not None:
+                    logger.warning(
+                        "llm_selection_unknown_seq",
+                        prompt_index=int(llm_call_index),
+                        seq=int(xi),
+                    )
             if out:
                 filtered_groups.append(out)
-        dropped = int(len(flat) - sum(len(g) for g in filtered_groups))
-        if logger is not None and dropped > 0:
-            logger.warning(
-                "llm_groups_unmarked_dropped",
-                prompt_index=int(llm_call_index),
-                dropped=int(dropped),
-                prompt_mark_count=int(max_mark),
-            )
         return filtered_groups
 
     if logger is not None:
@@ -1925,14 +1907,17 @@ async def _flush_buffer(
     if test_mode:
         rpath = os.path.join(response_out_dir, f"{prompt_prefix}{llm_call_index}.json")
         resp = None
+        resp_loaded = False
         if os.path.exists(rpath):
             try:
                 with open(rpath, "r", encoding="utf-8", errors="replace") as f:
                     resp = json.load(f)
             except Exception:
                 resp = None
-            if logger is not None:
-                logger.info("response_reused", path=rpath)
+            if resp is not None:
+                resp_loaded = True
+                if logger is not None:
+                    logger.info("response_reused", path=rpath)
         if resp is None:
             resp = simulate_response(sections, pick_count=5, logger=logger)
             _ = write_response_json(response_out_dir, f"{prompt_prefix}{llm_call_index}.json", resp, logger=logger)
@@ -1940,6 +1925,28 @@ async def _flush_buffer(
         resp_groups = parse_llm_response(json.dumps(resp, ensure_ascii=False), logger=logger)
         resp_groups_norm = _normalize_llm_groups(resp_groups)
         group_count, seq_count = _count_grouped_seqs(resp_groups_norm)
+        parse_failed = (not resp_groups) and (not _empty_selection_is_valid(resp))
+        if parse_failed:
+            failure_path = write_llm_failure_artifact(
+                failure_dir=failure_out_dir,
+                failure_name=f"{prompt_prefix}{llm_call_index}",
+                prompt_path=ppath,
+                failure=LLMCallFailure("llm_response_unparsed", retryable=True, details={"raw_chars": len(json.dumps(resp, ensure_ascii=False) or "")}),
+                extra={
+                    "prompt_index": int(llm_call_index),
+                    "prompt_prefix": prompt_prefix,
+                    "response_path": str(rpath or ""),
+                    "parse_failed": True,
+                    "sections": _sections_snapshot(sections),
+                },
+            )
+            if logger is not None:
+                logger.warning(
+                    "llm_response_unparsed",
+                    prompt_index=int(llm_call_index),
+                    response_path=str(rpath or ""),
+                    failure_path=str(failure_path or ""),
+                )
         _write_flush_debug_state(
             logger=logger,
             prompt_prefix=prompt_prefix,
@@ -1947,9 +1954,10 @@ async def _flush_buffer(
             phase="response_parsed",
             extra={
                 "response_path": str(rpath or ""),
-                "response_reused": bool(os.path.exists(rpath)),
+                "response_reused": bool(resp_loaded),
                 "group_count": int(group_count),
                 "seq_count": int(seq_count),
+                "parse_failed": bool(parse_failed),
             },
         )
         llm_groups_for_handle = resp_groups_norm
@@ -2047,6 +2055,7 @@ async def _flush_buffer(
                 "clear_buffer": True,
                 "group_count": int(group_count),
                 "seq_count": int(seq_count),
+                "parse_failed": bool(parse_failed),
                 "prompt_path": str(ppath or ""),
                 "response_path": str(rpath or ""),
             }
@@ -2080,6 +2089,7 @@ async def _flush_buffer(
                 "sql_mode": bool(sql_mode),
                 "xss_mode": bool(xss_mode),
                 "cmd_mode": bool(cmd_mode),
+                "sections": _sections_snapshot(sections),
             },
         )
         if logger is not None:
@@ -2087,6 +2097,11 @@ async def _flush_buffer(
                 logger.warning("llm_call_failed", prompt_index=llm_call_index, failure_path=failure_path)
             else:
                 logger.warning("llm_call_failed", prompt_index=llm_call_index)
+            logger.warning(
+                "buffer_flush_failed_sections",
+                prompt_index=int(llm_call_index),
+                sections=len(sections or []),
+            )
         _write_flush_debug_state(
             logger=logger,
             prompt_prefix=prompt_prefix,
@@ -2118,6 +2133,28 @@ async def _flush_buffer(
     resp_groups = parse_llm_response(txt, logger=logger)
     resp_groups_norm = _normalize_llm_groups(resp_groups)
     group_count, seq_count = _count_grouped_seqs(resp_groups_norm)
+    parse_failed = (not resp_groups) and (not _empty_selection_is_valid(resp_payload))
+    if parse_failed:
+        failure_path = write_llm_failure_artifact(
+            failure_dir=failure_out_dir,
+            failure_name=f"{prompt_prefix}{llm_call_index}",
+            prompt_path=ppath,
+            failure=LLMCallFailure("llm_response_unparsed", retryable=True, details={"raw_chars": len(txt or "")}),
+            extra={
+                "prompt_index": int(llm_call_index),
+                "prompt_prefix": prompt_prefix,
+                "response_path": str(rpath or ""),
+                "parse_failed": True,
+                "sections": _sections_snapshot(sections),
+            },
+        )
+        if logger is not None:
+            logger.warning(
+                "llm_response_unparsed",
+                prompt_index=int(llm_call_index),
+                response_path=str(rpath or ""),
+                failure_path=str(failure_path or ""),
+            )
     _write_flush_debug_state(
         logger=logger,
         prompt_prefix=prompt_prefix,
@@ -2128,6 +2165,7 @@ async def _flush_buffer(
             "group_count": int(group_count),
             "seq_count": int(seq_count),
             "response_chars": int(len(txt or "")),
+            "parse_failed": bool(parse_failed),
         },
     )
     llm_groups_for_handle = resp_groups_norm
@@ -2164,6 +2202,7 @@ async def _flush_buffer(
         "clear_buffer": True,
         "group_count": int(group_count),
         "seq_count": int(seq_count),
+        "parse_failed": bool(parse_failed),
         "prompt_path": str(ppath or ""),
         "response_path": str(rpath or ""),
     }
@@ -2437,19 +2476,47 @@ async def run_pipeline(
                         pass
                     if kind == "if":
                         try:
-                            ms = (item or {}).get("mark_seqs") or []
-                            ms0 = int(ms[0]) if ms else None
+                            mark_seqs = (item or {}).get("mark_seqs") or []
                         except Exception:
-                            ms0 = None
-                        if ms0 is not None:
-                            p = (item or {}).get("if_path")
-                            ln = (item or {}).get("if_line")
+                            mark_seqs = []
+                        seq_loc = {}
+                        for it in (item or {}).get("lines") or []:
+                            if not isinstance(it, dict):
+                                continue
+                            s = it.get("seq")
+                            p = it.get("path")
+                            ln = it.get("line")
+                            if s is None or not p or ln is None:
+                                continue
                             try:
-                                li = int(ln) if ln is not None else None
+                                seq_loc[int(s)] = (str(p), int(ln))
                             except Exception:
-                                li = None
-                            if p and li is not None:
-                                if_loc_by_seq[int(ms0)] = (str(p), int(li))
+                                continue
+                        first_mark = None
+                        if mark_seqs:
+                            try:
+                                first_mark = int(mark_seqs[0])
+                            except Exception:
+                                first_mark = None
+                        fallback_loc = None
+                        p = (item or {}).get("if_path")
+                        ln = (item or {}).get("if_line")
+                        try:
+                            li = int(ln) if ln is not None else None
+                        except Exception:
+                            li = None
+                        if p and li is not None:
+                            fallback_loc = (str(p), int(li))
+                        for ms in mark_seqs:
+                            try:
+                                msi = int(ms)
+                            except Exception:
+                                continue
+                            loc = seq_loc.get(msi)
+                            if loc is None and msi == first_mark:
+                                loc = fallback_loc
+                            if loc is not None:
+                                if_loc_by_seq[int(msi)] = loc
                     try:
                         loop.call_soon_threadsafe(q.put_nowait, item)
                     except Exception as ex:

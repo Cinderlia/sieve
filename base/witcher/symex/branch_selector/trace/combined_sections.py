@@ -309,6 +309,21 @@ def iter_combined_sections(
                     if logger is not None:
                         logger.info("switch_coverage_skip", seq=int(min_seq), switch_ids=[int(x) for x in switch_ids])
 
+            if logger is not None:
+                logger.info(
+                    "if_candidate",
+                    seq=int(min_seq),
+                    path=str(rec.get("path") or ""),
+                    line=rec.get("line"),
+                    want_if=bool(want_if),
+                    want_switch=bool(want_switch),
+                    if_ids=[int(x) for x in (if_ids or [])],
+                    switch_ids=[int(x) for x in (switch_ids or [])],
+                    skip_if=bool(skip_due_to_if),
+                    skip_switch=bool(skip_due_to_switch),
+                    enabled_if=bool(enable_if),
+                    enabled_switch=bool(enable_switch),
+                )
             if not ((if_ids and skip_due_to_if and (not switch_ids or skip_due_to_switch)) or (switch_ids and skip_due_to_switch and not if_ids)):
                 seq_i, rel_seqs = _expand_one_seq(
                     seq=int(min_seq),
@@ -325,7 +340,16 @@ def iter_combined_sections(
                     nearest_seq_count=nearest_seq_count,
                     farthest_seq_count=farthest_seq_count,
                     indices=indices,
+                    logger=logger,
                 )
+                if logger is not None:
+                    logger.info(
+                        "if_expand_done",
+                        seq=int(min_seq),
+                        seq_i=(int(seq_i) if seq_i is not None else None),
+                        rel_count=len(rel_seqs or []),
+                        rel_seqs=[int(x) for x in (rel_seqs or [])],
+                    )
                 if seq_i is not None:
                     rel2 = []
                     seen = set()
@@ -340,6 +364,25 @@ def iter_combined_sections(
                         if loc:
                             locs.append(loc)
                     lines = map_result_set_to_source_lines(scope_root, locs, trace_index_path=trace_index_path, windows_root=windows_root)
+                    if logger is not None:
+                        logger.info(
+                            "if_lines_built",
+                            seq=int(min_seq),
+                            seq_i=int(seq_i),
+                            locs=[str(l) for l in locs if l],
+                            line_count=len(lines or []),
+                            line_seqs=[int(it.get("seq")) for it in (lines or []) if isinstance(it, dict) and it.get("seq") is not None],
+                            has_anchor=bool(any(isinstance(it, dict) and it.get("seq") is not None and int(it.get("seq")) == int(min_seq) for it in (lines or []))),
+                        )
+                    if not any(isinstance(it, dict) and it.get("seq") is not None and int(it.get("seq")) == int(min_seq) for it in (lines or [])):
+                        if logger is not None:
+                            logger.error(
+                                "section_anchor_missing",
+                                seq=int(min_seq),
+                                path=str(rec.get("path") or ""),
+                                line=rec.get("line"),
+                            )
+                        continue
                     sig = _build_sig(lines)
                     yielded_if.add(int(min_seq))
                     if_path = norm_nodes_path(str(rec.get("path") or "")) if rec.get("path") else ""

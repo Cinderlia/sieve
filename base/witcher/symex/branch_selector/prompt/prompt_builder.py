@@ -83,11 +83,6 @@ def format_section(seq: int, lines: List[Dict], mark_seqs: Optional[Iterable[int
             mark_set.add(int(ms))
         except Exception:
             continue
-    if not mark_set:
-        try:
-            mark_set.add(int(seq))
-        except Exception:
-            pass
     grouped_keys = []
     best_by_key = {}
     for it in lines or []:
