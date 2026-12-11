@@ -21,22 +21,25 @@ from typing import Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 _COMMENT_RE = re.compile(r"//[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
-_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
-_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
-_VAR_RE = re.compile(r"\$[A-Za-z_]\w*")
 _WS_RE = re.compile(r"\s+")
-_TOKEN_RE = re.compile(r"\$v|[A-Za-z_]\w*|\d+|\S")
+_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|\d+|\S")
 
-DEFAULT_SIMILARITY = 0.85
+# Only cosmetic differences may be folded into one group: a different
+# variable, key or literal means the branch reads a different input, and
+# merging it would silently drop coverage.
+DEFAULT_SIMILARITY = 1.0
 
 
 def normalize_if_code(code: str) -> str:
-    """Normalize source for pattern comparison."""
+    """Normalize source for pattern comparison.
+
+    Only cosmetic differences (comments, whitespace, case) are folded.
+    Variable names and literal values are kept on purpose: folding them
+    made conditions that read different inputs look identical, which
+    silently dropped real entry branches from the prompt.
+    """
     s = str(code or "")
     s = _COMMENT_RE.sub(" ", s)
-    s = _STRING_RE.sub("''", s)
-    s = _NUMBER_RE.sub("0", s)
-    s = _VAR_RE.sub("$v", s)
     s = _WS_RE.sub(" ", s).strip().lower()
     return s
 
