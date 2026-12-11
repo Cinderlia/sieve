@@ -43,6 +43,8 @@ Explicit rules:
 14. [SHOULD SELECT] For variables that are uncertain about their source, prioritize whether they might originate from GET, POST, COOKIE, SESSION, environment variables, database query results, or user-controllable files.
 15. [SHOULD SELECT] If the variable name or usage pattern suggests it may be user input (e.g., $input, $param, $data), select the branch.
 16. [SHOULD SELECT] For business data variables, it is generally assumed that they may originate from user input.
+17. [SHOULD SELECT FIRST] A branch whose condition comes from external input and whose body directly reaches a security-sensitive operation (SQL query execution, echoing user-controlled data, file read/write, command execution, including a user-controlled path) is a high-value entry; prefer it over branches that only manage state such as login/session bookkeeping.
+18. [SHOULD SELECT FIRST] A request dispatch branch (e.g., "if (isset(<input>))" or a switch on a request parameter) that decides whether the following processing code runs at all is an entry branch; prefer it over branches that only select a configuration variant.
 
 If the explicit rules do not cover all possible scenarios, please select any branch that is likely to be influenced by external inputs.
 
