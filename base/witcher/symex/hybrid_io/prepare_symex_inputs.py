@@ -205,6 +205,10 @@ def write_command_files(
     with cmd_txt.open("w", encoding="utf-8") as wf:
         wf.write("export OPCODE_TRACE=trace.log\n")
         for key in wanted:
+            if key == "WITCHER_PRINT_OP" and not str(env.get(key, "") or ""):
+                # An empty WITCHER_PRINT_OP makes the instrumented php-cgi treat the
+                # optional opcode dump as enabled and crash; omit it when unset.
+                continue
             wf.write(f'export {key}="{env.get(key, "")}"\n')
 
     with env_sh.open("w", encoding="utf-8") as wf:
@@ -212,6 +216,8 @@ def write_command_files(
         wf.write("set -euo pipefail\n")
         wf.write("export OPCODE_TRACE=trace.log\n")
         for key in wanted:
+            if key == "WITCHER_PRINT_OP" and not str(env.get(key, "") or ""):
+                continue
             wf.write(f'export {key}="{env.get(key, "")}"\n')
 
     with trace_env_sh.open("w", encoding="utf-8") as wf:
@@ -220,6 +226,8 @@ def write_command_files(
         method_v = str(env.get("METHOD", "") or "")
         for key in trace_wanted:
             val = env.get(key, "")
+            if key == "WITCHER_PRINT_OP" and not str(val or ""):
+                continue
             if (not val) and key in auth_snapshot:
                 val = auth_snapshot.get(key, "")
             if (not val) and key == "REQUEST_METHOD":
@@ -250,6 +258,8 @@ def write_command_files(
         wf.write('printf \'%s\' \'{"all": true}\' > "/tmp/tia-probes/$PROBE_ID/spec.json" 2>/dev/null || true\n')
         wf.write('echo "$PROBE_ID" > "$PWD/probe_id.txt" 2>/dev/null || true\n')
         for key in wanted:
+            if key == "WITCHER_PRINT_OP" and not str(env.get(key, "") or ""):
+                continue
             wf.write(_shell_export(key, env.get(key, "")))
         wf.write('if [ -f "$PWD/trace_env_overrides.sh" ]; then source "$PWD/trace_env_overrides.sh"; fi\n')
         wf.write('{\n')
@@ -269,7 +279,7 @@ def write_command_files(
         wf.write('  echo "NO_WC_EXTRA=${NO_WC_EXTRA:-}"\n')
         wf.write('  echo "AFL_PRELOAD=${AFL_PRELOAD:-}"\n')
         wf.write('  echo "DO_JSON=${DO_JSON:-}"\n')
-        wf.write('  echo "WITCHER_PRINT_OP=${WITCHER_PRINT_OP:-}"\n')
+        wf.write('  if [ -n "${WITCHER_PRINT_OP:-}" ]; then echo "WITCHER_PRINT_OP=$WITCHER_PRINT_OP"; fi\n')
         wf.write('  echo "REDIRECT_STATUS=${REDIRECT_STATUS:-}"\n')
         wf.write('  echo "HTTP_REDIRECT_STATUS=${HTTP_REDIRECT_STATUS:-}"\n')
         wf.write('  echo "method_map=$method_map"\n')
