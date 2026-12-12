@@ -587,6 +587,7 @@ _DEFAULT_LLM_TAINT_TEMPLATE_TAIL = (
     "- superglobal reads: $_GET, $_POST, $_COOKIE, $_REQUEST, $_SERVER, $_FILES are user input.\n"
     "Do not report items whose value cannot flow into {name} (unrelated output, debug text, unassigned constants).\n"
     "The code block may be clipped from a larger program. Identifiers outside the block are unavailable; do not invent them.\n"
+    "Lines beginning with # are annotations added by the framework (function ranges and call-site argument mapping); they are not source code.\n"
     "Return at most 40 items, ordered from the most direct influence to the most indirect.\n"
     "Each seq must be copied from the beginning of the line that contains the item; when several items share a line, use name to distinguish them.\n"
     "If no influencing item is found, return an empty array.\n"
@@ -1012,9 +1013,11 @@ def _slice_region(seq, ref_seq, frames):
     return 'after'
 
 
-def _slice_section_header(name, frames=None, ref_seq=None):
-    """Header line for one prompt region (S97)."""
+def _slice_section_header(name, frames=None, ref_seq=None, ann=None):
+    """Header line for one prompt region (S97/SF1)."""
     if name == 'body':
+        if isinstance(ann, dict) and ann.get('header'):
+            return ann.get('header')
         label = 'FUNCTION BODY'
         try:
             from branch_selector.trace.trace_frames import innermost_frame
@@ -1031,7 +1034,7 @@ def _slice_section_header(name, frames=None, ref_seq=None):
         return '## ' + label
     return {
         'globals': '## INCLUDE-TIME GLOBALS (before taint)',
-        'caller_args': '## CALLER ARGS (call site)',
+        'caller_args': '## CALL SITE (caller arguments)',
         'after': '## AFTER TAINT (post-return)',
         'other': '## OTHER LOCATIONS',
     }.get(name, '## ' + str(name).upper())
@@ -1085,7 +1088,7 @@ def fold_slice_block_sections(block, limit_chars):
             out.extend(body)
         return '\n'.join(out)
 
-    order = ('INCLUDE-TIME GLOBALS', 'AFTER TAINT', 'CALLER ARGS', 'FUNCTION BODY')
+    order = ('INCLUDE-TIME GLOBALS', 'AFTER TAINT', 'CALL SITE', 'CALLER ARGS', 'FUNCTION BODY')
     for keep in (3, 1):
         for key in order:
             for header, body in groups:
@@ -1176,6 +1179,16 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
             frames = get_trace_frames(tp) if tp else None
         except Exception:
             frames = None
+    ann = None
+    try:
+        if isinstance(ctx, dict) and frames is not None and ref_seq is not None:
+            from branch_selector.trace.trace_frames import innermost_frame
+            from llm_utils.slice_func_meta import function_annotations
+
+            ref_fr = innermost_frame(frames, int(ref_seq))
+            ann = function_annotations(ctx, ref_fr)
+    except Exception:
+        ann = None
     buckets = {'globals': [], 'caller_args': [], 'body': [], 'after': [], 'other': []}
     j = 0
     seen_loc = set()
@@ -1226,11 +1239,22 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
     rest = []
     for name in ('globals', 'caller_args', 'body', 'after', 'other'):
         rows = buckets.get(name) or []
-        if not rows:
+        has_ann_lines = (
+            name == 'caller_args'
+            and isinstance(ann, dict)
+            and bool(ann.get('arg_lines'))
+        )
+        if not rows and not has_ann_lines:
             continue
         rows.sort(key=lambda x: (x[0], x[1], x[2]))
-        rest.append(_slice_section_header(name, frames, ref_seq))
+        rest.append(_slice_section_header(name, frames, ref_seq, ann))
+        if name == 'body' and isinstance(ann, dict):
+            rest.extend(ann.get('body_prelude') or [])
+        if name == 'caller_args' and isinstance(ann, dict):
+            rest.extend(ann.get('arg_lines') or [])
         rest.extend([s for _, _, _, s in rows])
+        if name == 'body' and isinstance(ann, dict) and ann.get('end_line'):
+            rest.append(ann.get('end_line'))
     if preamble_out and rest:
         lines = ['## INCLUDE-TIME GLOBALS (taint scope preamble)'] + list(preamble_out) + [''] + rest
     elif preamble_out:
