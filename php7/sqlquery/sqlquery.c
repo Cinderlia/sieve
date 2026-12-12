@@ -50,6 +50,7 @@ typedef void *sqlq_row_ptr_t;
 #include "zend_virtual_cwd.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <ctype.h>
@@ -94,6 +95,10 @@ typedef struct {
 	char *sql;
 	size_t sql_len;
 	char *stack_text;
+	zval stack_frames;
+	bool stack_frames_init;
+	int stack_depth;
+	bool stack_truncated;
 
 	bool prepared_match;
 	bool selected;
@@ -401,6 +406,82 @@ static char *sqlq_stack_text(int max_depth)
 	return *buf ? estrdup(buf) : NULL;
 }
 
+/* Maximum number of userland frames kept for the structured stack. */
+static int sqlq_stack_max_frames(void)
+{
+	char *raw = sapi_getenv("TIA_PROBE_MAX_FRAMES", sizeof("TIA_PROBE_MAX_FRAMES") - 1);
+	int depth = 32;
+
+	if (raw != NULL) {
+		int parsed = atoi(raw);
+		if (parsed > 0 && parsed <= 64) {
+			depth = parsed;
+		}
+		efree(raw);
+	}
+	return depth;
+}
+
+/*
+ * Structured snapshot of the userland call stack: one entry per frame with the
+ * call site, the function/class it belongs to and that function's line range.
+ */
+static void sqlq_stack_frames(zval *out, int max_depth, int *depth, bool *truncated)
+{
+	zend_execute_data *ex = EG(current_execute_data);
+	int n = 0;
+
+	array_init(out);
+	*depth = 0;
+	*truncated = false;
+	while (ex != NULL) {
+		if (ex->func != NULL && ex->func->type == ZEND_USER_FUNCTION && ex->opline != NULL) {
+			zval frame;
+			const zend_op_array *op_array = &ex->func->op_array;
+			zend_string *fname = ex->func->common.function_name;
+			zend_class_entry *scope = ex->func->common.scope;
+			zend_long start_line;
+			zend_long end_line;
+
+			if (n >= max_depth) {
+				*truncated = true;
+				break;
+			}
+			start_line = (op_array->last > 0) ? (zend_long)op_array->opcodes[0].lineno : 0;
+			end_line = (op_array->last > 0) ? (zend_long)op_array->opcodes[op_array->last - 1].lineno : 0;
+
+			array_init(&frame);
+			add_assoc_string(&frame, "file", ZSTR_VAL(op_array->filename));
+			add_assoc_long(&frame, "line", (zend_long)ex->opline->lineno);
+			add_assoc_string(&frame, "function", fname != NULL ? ZSTR_VAL(fname) : "");
+			add_assoc_string(&frame, "class", scope != NULL ? ZSTR_VAL(scope->name) : "");
+			if (scope != NULL) {
+				add_assoc_string(&frame, "type",
+					(ex->func->common.fn_flags & ZEND_ACC_STATIC) ? "::" : "->");
+			} else {
+				add_assoc_string(&frame, "type", "");
+			}
+			add_assoc_string(&frame, "kind", "user");
+			add_assoc_long(&frame, "func_start_line", start_line);
+			add_assoc_long(&frame, "func_end_line", end_line);
+			add_next_index_zval(out, &frame);
+			n++;
+		}
+		ex = ex->prev_execute_data;
+	}
+	*depth = n;
+}
+
+static void sqlq_ctx_capture_stack(sqlq_ctx *ctx)
+{
+	ctx->stack_text = cfg.all_mode ? sqlq_stack_text(8) : NULL;
+	if (cfg.all_mode) {
+		sqlq_stack_frames(&ctx->stack_frames, sqlq_stack_max_frames(),
+			&ctx->stack_depth, &ctx->stack_truncated);
+		ctx->stack_frames_init = true;
+	}
+}
+
 static void sqlq_ctx_free(sqlq_ctx *ctx)
 {
 	if (ctx == NULL) {
@@ -423,6 +504,9 @@ static void sqlq_ctx_free(sqlq_ctx *ctx)
 	}
 	if (ctx->stack_text != NULL) {
 		efree(ctx->stack_text);
+	}
+	if (ctx->stack_frames_init) {
+		zval_ptr_dtor(&ctx->stack_frames);
 	}
 	efree(ctx);
 }
@@ -1784,6 +1868,31 @@ static void sqlq_add_ctx_to_queries(zval *queries, sqlq_ctx *ctx, uint32_t call_
 	if (ctx->stack_text != NULL) {
 		add_assoc_string(&q, "call_stack", ctx->stack_text);
 	}
+	if (ctx->stack_frames_init) {
+		zval frames_copy;
+		zval *frame0;
+
+		ZVAL_COPY(&frames_copy, &ctx->stack_frames);
+		add_assoc_zval(&q, "call_frames", &frames_copy);
+		add_assoc_long(&q, "stack_depth", ctx->stack_depth);
+		add_assoc_bool(&q, "stack_truncated", ctx->stack_truncated);
+		add_assoc_long(&q, "schema_version", 2);
+		frame0 = zend_hash_index_find(Z_ARRVAL(ctx->stack_frames), 0);
+		if (frame0 != NULL && Z_TYPE_P(frame0) == IS_ARRAY) {
+			zval site;
+			zval *zf = zend_hash_str_find(Z_ARRVAL_P(frame0), "file", sizeof("file") - 1);
+			zval *zl = zend_hash_str_find(Z_ARRVAL_P(frame0), "line", sizeof("line") - 1);
+
+			array_init(&site);
+			if (zf != NULL && Z_TYPE_P(zf) == IS_STRING) {
+				add_assoc_string(&site, "file", Z_STRVAL_P(zf));
+			}
+			if (zl != NULL && Z_TYPE_P(zl) == IS_LONG) {
+				add_assoc_long(&site, "line", Z_LVAL_P(zl));
+			}
+			add_assoc_zval(&q, "call_site", &site);
+		}
+	}
 	add_assoc_long(&q, "row_count",
 		(zend_long)(ctx->has_meta_rows ? ctx->meta_rows : ctx->row_count));
 	add_assoc_bool(&q, "row_count_known", ctx->has_meta_rows || ctx->rows_init);
@@ -1978,7 +2087,7 @@ static enum_func_status sqlq_stmt_execute(MYSQLND_STMT *const s)
 	ctx->prepared_match = prepared_match;
 	ctx->selected = selected;
 	ctx->target_index = target_idx;
-	ctx->stack_text = cfg.all_mode ? sqlq_stack_text(8) : NULL;
+	sqlq_ctx_capture_stack(ctx);
 	ctx->query_stack_match = stack_match;
 	ctx->matched_at_origin = origin_match;
 	ctx->executed = true;
@@ -2037,7 +2146,7 @@ static enum_func_status sqlq_conn_query(MYSQLND_CONN_DATA *conn, const char *con
 	ctx->prepared_match = matched_by_prepare;
 	ctx->selected = selected;
 	ctx->target_index = target_idx;
-	ctx->stack_text = cfg.all_mode ? sqlq_stack_text(8) : NULL;
+	sqlq_ctx_capture_stack(ctx);
 	ctx->query_stack_match = stack_match;
 	ctx->matched_at_origin = origin_match;
 	ctx->executed = true;

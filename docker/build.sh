@@ -46,6 +46,13 @@ fi
 
 for version in "${php_versions[@]}"; do
     python3 ${DIR}/checkout.py ${version}
+
+    # The Dockerfiles compile php${version}/sqlquery into the image; keep that
+    # per-version copy in sync with the canonical base/php-sqlquery source.
+    ext_src="${DIR}/../base/php-sqlquery"
+    ext_dst="${DIR}/../php${version}/sqlquery"
+    mkdir -p "${ext_dst}"
+    cp -f "${ext_src}/sqlquery.c" "${ext_src}/php_sqlquery.h" "${ext_src}/config.m4" "${ext_dst}/"
 done
 
 if [[ "$BUILD_ALL" == true ]]; then
