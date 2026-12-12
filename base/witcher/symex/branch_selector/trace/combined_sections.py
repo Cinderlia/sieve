@@ -25,6 +25,7 @@ from if_branch_coverage.if_scope import get_if_file_path
 from utils.extractors.if_extract import collect_if_ids_for_record, collect_switch_ids_for_record
 from utils.cpg_utils.graph_mapping import norm_nodes_path, safe_int, resolve_top_id
 from branch_selector.trace.if_pattern_match import SourceLineCache, is_if_line, is_switch_line
+from branch_selector.trace import branch_stats
 from branch_selector.sql.sql_pattern_match import is_sql_line
 from branch_selector.xss.xss_pattern_match import is_xss_line
 from branch_selector.cmd.cmd_pattern_match import is_cmd_line
@@ -573,7 +574,18 @@ def iter_combined_sections(
             if if_ids and not skip_due_to_if:
                 covered_map: Dict[int, bool] = {}
                 miss_ids = []
+                stats_skip = False
                 for if_id in if_ids:
+                    kp = get_if_file_path(int(if_id), parent_of, nodes, top_id_to_file)
+                    kln = (nodes.get(int(if_id)) or {}).get("lineno")
+                    if kp and kln is not None and branch_stats.is_uncoverable(kp, kln):
+                        if logger is not None:
+                            logger.info("if_uncoverable_skip", if_id=int(if_id), path=str(kp or ""), line=int(kln))
+                        stats_skip = True
+                        break
+                    if kp and kln is not None and branch_stats.is_covered(kp, kln):
+                        covered_map[int(if_id)] = True
+                        continue
                     if int(if_id) in if_cov_cache:
                         covered = bool(if_cov_cache[int(if_id)])
                         if_cached_hit_count += 1
@@ -584,35 +596,66 @@ def iter_combined_sections(
                         if_cov_cache[int(if_id)] = bool(covered)
                         miss_ids.append(int(if_id))
                     covered_map[int(if_id)] = bool(covered)
-                all_covered = True
-                for if_id in if_ids:
-                    covered = covered_map.get(int(if_id))
-                    if not bool(covered):
-                        all_covered = False
-                if all_covered:
+                if stats_skip:
                     skip_due_to_if = True
-                    if miss_ids and logger is not None:
-                        logger.info("if_coverage_skip", seq=int(min_seq), if_ids=[int(x) for x in if_ids])
+                else:
+                    all_covered = True
+                    for if_id in if_ids:
+                        if not bool(covered_map.get(int(if_id))):
+                            all_covered = False
+                    if all_covered:
+                        skip_due_to_if = True
+                        for if_id in if_ids:
+                            kp = get_if_file_path(int(if_id), parent_of, nodes, top_id_to_file)
+                            kln = (nodes.get(int(if_id)) or {}).get("lineno")
+                            if kp and kln is not None:
+                                branch_stats.mark_covered(kp, kln)
+                        if miss_ids and logger is not None:
+                            logger.info("if_coverage_skip", seq=int(min_seq), if_ids=[int(x) for x in if_ids])
 
             if switch_ids and not skip_due_to_switch:
                 cov_map_by_id: Dict[int, Dict[int, bool]] = {}
+                stats_skip = False
+                stats_all_covered = True
+                switch_keys: Dict[int, Tuple[str, int]] = {}
                 for switch_id in switch_ids:
+                    kp = get_if_file_path(int(switch_id), parent_of, nodes, top_id_to_file)
+                    kln = (nodes.get(int(switch_id)) or {}).get("lineno")
+                    if kp and kln is not None:
+                        switch_keys[int(switch_id)] = (kp, int(kln))
+                        if branch_stats.is_uncoverable(kp, kln):
+                            if logger is not None:
+                                logger.info("switch_uncoverable_skip", switch_id=int(switch_id), path=str(kp), line=int(kln))
+                            stats_skip = True
+                            break
+                        if branch_stats.is_covered(kp, kln):
+                            cov_map_by_id[int(switch_id)] = {}
+                            continue
+                    stats_all_covered = False
                     if int(switch_id) in switch_cov_cache:
                         cov_map_by_id[int(switch_id)] = switch_cov_cache[int(switch_id)]
                     else:
                         cov_map = check_switch_branch_coverage(int(switch_id))
                         switch_cov_cache[int(switch_id)] = cov_map
                         cov_map_by_id[int(switch_id)] = cov_map
-                all_switch_covered = True
-                for switch_id in switch_ids:
-                    cov_map = cov_map_by_id.get(int(switch_id)) or {}
-                    covered_all = bool(cov_map) and all(bool(v) for v in cov_map.values())
-                    if not covered_all:
-                        all_switch_covered = False
-                if all_switch_covered:
+                if stats_skip:
                     skip_due_to_switch = True
-                    if logger is not None:
-                        logger.info("switch_coverage_skip", seq=int(min_seq), switch_ids=[int(x) for x in switch_ids])
+                else:
+                    all_switch_covered = bool(stats_all_covered and cov_map_by_id)
+                    for switch_id in switch_ids:
+                        if not all_switch_covered:
+                            break
+                        if int(switch_id) in switch_keys and branch_stats.is_covered(switch_keys[int(switch_id)][0], switch_keys[int(switch_id)][1]):
+                            continue
+                        cov_map = cov_map_by_id.get(int(switch_id)) or {}
+                        if not (bool(cov_map) and all(bool(v) for v in cov_map.values())):
+                            all_switch_covered = False
+                    if all_switch_covered:
+                        skip_due_to_switch = True
+                        for switch_id, (kp, kln) in switch_keys.items():
+                            branch_stats.mark_covered(kp, kln)
+                        if logger is not None:
+                            logger.info("switch_coverage_skip", seq=int(min_seq), switch_ids=[int(x) for x in switch_ids])
 
             if logger is not None:
                 logger.info(

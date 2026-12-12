@@ -58,6 +58,23 @@ class SymexHandle:
         self.daemon_proc = daemon_proc
 
 
+def _campaign_report_dir(work_dir: str, config_path: str) -> Optional[str]:
+    """Return the directory witcher copies ``work/`` into for this campaign."""
+    wd = os.path.realpath(work_dir)
+    ver_dir = os.path.dirname(wd)
+    testver = os.path.basename(ver_dir)
+    testname = ""
+    try:
+        with open(config_path, "r", encoding="utf-8", errors="replace") as f:
+            testname = str((json.load(f) or {}).get("testname") or "").strip()
+    except Exception:
+        testname = ""
+    if not testname or not testver:
+        return None
+    base = "/results" if os.path.isdir("/results") else ver_dir
+    return os.path.join(base, f"{testname}-{testver}")
+
+
 def start_symex_hybrid(*, work_dir: str, config_path: str, request_data_path: str, trace_timeout: int = 30, enabled: bool = True) -> Optional[SymexHandle]:
     if not enabled:
         return None
@@ -109,6 +126,9 @@ def start_symex_hybrid(*, work_dir: str, config_path: str, request_data_path: st
     print(f"[WC] Starting symex: {' '.join(cmd)}")
     env = os.environ.copy()
     env["WC_IF_STMT_CACHE_PATH"] = if_cache_path
+    report_dir = _campaign_report_dir(wd, cfg)
+    if report_dir:
+        env["WC_BRANCH_STATS_PATH"] = os.path.join(report_dir, "branch_stats.json")
     proc = subprocess.Popen(
         cmd,
         cwd=str(symex_root),

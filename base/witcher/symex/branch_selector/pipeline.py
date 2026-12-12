@@ -1655,6 +1655,50 @@ def _write_branch_random_log(
     return log_path
 
 
+def _if_emit_locs(emit: dict) -> List[Tuple[str, Optional[int]]]:
+    out: List[Tuple[str, Optional[int]]] = []
+    seen = set()
+    lines = emit.get("lines") or []
+    for ms in emit.get("mark_seqs") or []:
+        try:
+            seq = int(ms)
+        except Exception:
+            continue
+        loc = None
+        for it in lines:
+            if not isinstance(it, dict) or it.get("seq") is None:
+                continue
+            try:
+                if int(it.get("seq")) != seq:
+                    continue
+            except Exception:
+                continue
+            loc = (str(it.get("path") or ""), it.get("line"))
+            break
+        if loc is None:
+            loc = (str(emit.get("if_path") or ""), emit.get("if_line"))
+        try:
+            key = (loc[0], int(loc[1]))
+        except Exception:
+            continue
+        if not loc[0] or key in seen:
+            continue
+        seen.add(key)
+        out.append(loc)
+    return out
+
+
+def _record_if_emit_stats(emit: dict, logger: Optional[Logger] = None) -> None:
+    """Count one branch-selector entry per (path, line) in the global record."""
+    try:
+        from branch_selector.trace import branch_stats
+        for path, line in _if_emit_locs(emit):
+            branch_stats.record_selection(path, line)
+    except Exception as ex:
+        if logger is not None:
+            logger.warning("branch_stats_record_failed", error=str(ex))
+
+
 async def _handle_llm_response(
     seqs_groups: List[List[int]],
     *,
@@ -2932,6 +2976,7 @@ async def run_pipeline(
                 for emit in folder.flush():
                     if not if_registry.accept(emit):
                         continue
+                    _record_if_emit_stats(emit, logger=logger)
                     sec = format_section(int(emit.get("seq")), emit.get("lines") or [], mark_seqs=emit.get("mark_seqs"), logger=logger)
                     candidate_sections = list(slot["sections"]) + [sec]
                     candidate_prompt = build_prompt(sections=candidate_sections, separator="====", base_prompt=cfg.base_prompt, logger=logger)
@@ -2959,6 +3004,7 @@ async def run_pipeline(
             for emit in emits:
                 if not if_registry.accept(emit):
                     continue
+                _record_if_emit_stats(emit, logger=logger)
                 sec = format_section(int(emit.get("seq")), emit.get("lines") or [], mark_seqs=emit.get("mark_seqs"), logger=logger)
                 candidate_sections = list(slot["sections"]) + [sec]
                 candidate_prompt = build_prompt(sections=candidate_sections, separator="====", base_prompt=cfg.base_prompt, logger=logger)
