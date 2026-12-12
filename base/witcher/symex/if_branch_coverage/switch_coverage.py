@@ -60,8 +60,19 @@ class SwitchBranchCoverageService:
         cfg = self.config
         raw = cfg.raw if isinstance(cfg.raw, dict) else {}
         v = raw.get("coverage_json_path") if isinstance(raw.get("coverage_json_path"), str) else ""
-        self.cc_path = v.strip() if v else find_cc_json(self.input_dir)
-        self.coverage_index = build_coverage_index(load_coverage(self.cc_path)) if self.cc_path else {}
+        path = v.strip() if v else find_cc_json(self.input_dir)
+        sig = ("", 0, 0)
+        if path and os.path.exists(path):
+            try:
+                st = os.stat(path)
+                sig = (path, float(st.st_mtime), int(st.st_size))
+            except Exception:
+                sig = (path, 0, 0)
+        if sig == getattr(self, "_cc_sig", None):
+            return
+        self._cc_sig = sig
+        self.cc_path = path
+        self.coverage_index = build_coverage_index(load_coverage(path)) if path else {}
 
     def check_switch_coverage(self, switch_id) -> Dict[int, bool]:
         """Return {case_id: covered_bool} for all cases under the switch."""
@@ -96,9 +107,9 @@ def get_service(config_path: Optional[str] = None) -> SwitchBranchCoverageServic
 
 
 def check_switch_branch_coverage(switch_id, config_path: Optional[str] = None) -> Dict[int, bool]:
-    return {}
-    # svc = get_service(config_path=config_path)
-    # return svc.check_switch_coverage(switch_id)
+    svc = get_service(config_path=config_path)
+    svc.reload_coverage()
+    return svc.check_switch_coverage(switch_id)
 
 
 def reload_switch_branch_coverage(config_path: Optional[str] = None) -> None:

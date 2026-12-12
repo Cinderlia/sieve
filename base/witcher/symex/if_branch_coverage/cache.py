@@ -66,8 +66,9 @@ class IfBranchCoverageCache:
             return
         self._cache[ks] = bool(value)
         self._dirty += 1
-        if self._dirty >= 200:
-            self._save()
+        # Persist immediately: the analyzer process and the long-lived
+        # branch-selector process must see the same positive cache.
+        self._save()
 
     def reset(self):
         self._cache = {}

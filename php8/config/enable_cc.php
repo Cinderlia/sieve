@@ -66,11 +66,19 @@ if (file_exists("/tmp/start_test.dat") && $do_cc) {
     $coverage_dpath = "/dev/shm/coverages/" . $group_key . "/";
     if (!is_dir($coverage_dpath)) {
         @mkdir($coverage_dpath, 0777, true);
+        @chmod(dirname($coverage_dpath), 0777);
+        @chmod($coverage_dpath, 0777);
+    } else if (!is_writable($coverage_dpath)) {
+        @chmod($coverage_dpath, 0777);
     }
     if (!is_dir($coverage_dpath)) {
         $coverage_dpath = "/tmp/coverages/" . $group_key . "/";
         if (!is_dir($coverage_dpath)) {
             @mkdir($coverage_dpath, 0777, true);
+            @chmod(dirname($coverage_dpath), 0777);
+            @chmod($coverage_dpath, 0777);
+        } else if (!is_writable($coverage_dpath)) {
+            @chmod($coverage_dpath, 0777);
         }
     }
 

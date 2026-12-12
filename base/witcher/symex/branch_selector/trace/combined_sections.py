@@ -19,8 +19,8 @@ from branch_selector.xss.xss_scope_expand import _expand_one_xss_seq
 from branch_selector.cmd.cmd_query_detector import find_cmd_calls_in_record
 from branch_selector.cmd.cmd_scope_expand import _expand_one_cmd_seq
 from llm_utils.prompts.prompt_utils import map_result_set_to_source_lines
-from if_branch_coverage import check_if_branch_coverage
-from if_branch_coverage.switch_coverage import check_switch_branch_coverage
+from if_branch_coverage import check_if_branch_coverage, reload_if_branch_coverage
+from if_branch_coverage.switch_coverage import check_switch_branch_coverage, reload_switch_branch_coverage
 from if_branch_coverage.if_scope import get_if_file_path
 from utils.extractors.if_extract import collect_if_ids_for_record, collect_switch_ids_for_record
 from utils.cpg_utils.graph_mapping import norm_nodes_path, safe_int, resolve_top_id
@@ -455,6 +455,13 @@ def iter_combined_sections(
     logger: Optional[Logger] = None,
 ) -> Iterable[Tuple[str, dict]]:
     seq_to_index = build_seq_to_index(trace_index_records)
+    # Coverage grows while the campaign runs; refresh here so a long-lived
+    # branch selector (and the per-seq analyzers) see the newest report.
+    try:
+        reload_if_branch_coverage()
+        reload_switch_branch_coverage()
+    except Exception:
+        pass
     cached_if_keys = _load_if_branch_cache_ids(if_branch_cache_path) if if_branch_cache_skip else set()
     if_cov_cache: Dict[int, bool] = {}
     if_cached_hit_count = 0

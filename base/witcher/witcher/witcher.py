@@ -2762,8 +2762,10 @@ class Witcher():
 
         reporter.set_script_filename(target_path)
 
-        # Coverage daemon entry disabled (keep implementation for later restore).
-        # self._start_coverage_daemon()
+        # Coverage daemon merges the per-request cc.json files written by
+        # enable_cc.php; the symbolic executor reads the merged group file to
+        # skip branches that are already covered.
+        self._start_coverage_daemon()
         db_backup_enabled = bool(self.jconfig.get("witcher_db_backup_enabled", True))
         try:
             self.db_backup_manager = DBBackupManager(
@@ -2993,8 +2995,7 @@ class Witcher():
                     except Exception:
                         pass
             chown_files()
-            # Coverage snapshot entry disabled (keep implementation for later restore).
-            # self._snapshot_and_stop_coverage_daemon(result_storage_pathname or target_path)
+            self._snapshot_and_stop_coverage_daemon(result_storage_pathname or target_path)
             stop_symex(self.symex_handle)
             self.symex_handle = None
             reporter.stop()
@@ -3018,14 +3019,24 @@ class Witcher():
         return f"+{first}+{second}"
 
     def _find_global_coverage_file(self) -> str:
+        # enable_cc.php names the group after the first two path components of
+        # the executed script (e.g. +app+dvwa). Prefer the group that matches
+        # our appdir so a sibling app sharing the container cannot win, but
+        # fall back to the newest report when that group is missing.
+        candidates = []
+        for root in ("/dev/shm/coverages", "/tmp/coverages"):
+            for path in glob.glob(os.path.join(root, "*", "*.cc.json")):
+                group_dir = os.path.basename(os.path.dirname(path))
+                if os.path.basename(path) == group_dir + ".cc.json":
+                    candidates.append(path)
         group_key = self._get_coverage_group_key()
-        p1 = f"/dev/shm/coverages/{group_key}/{group_key}.cc.json"
-        p2 = f"/tmp/coverages/{group_key}/{group_key}.cc.json"
-        if os.path.isfile(p1):
-            return p1
-        if os.path.isfile(p2):
-            return p2
-        return p1
+        preferred = [p for p in candidates
+                     if os.path.basename(os.path.dirname(p)) == group_key]
+        if preferred:
+            return max(preferred, key=lambda p: os.path.getmtime(p))
+        if candidates:
+            return max(candidates, key=lambda p: os.path.getmtime(p))
+        return f"/dev/shm/coverages/{group_key}/{group_key}.cc.json"
 
     def _start_coverage_daemon(self) -> None:
         if self.coverage_daemon_proc and self.coverage_daemon_proc.poll() is None:
@@ -3058,27 +3069,22 @@ class Witcher():
                 start_new_session=(os.name != "nt"),
             )
             print(f"[WC] Starting coverage daemon: {' '.join(cmd)}")
+            # The daemon creates /tmp/start_test.dat after its first merge
+            # pass; wait briefly so the first fuzz requests are captured.
+            flag = "/tmp/start_test.dat"
+            for _ in range(50):
+                if os.path.exists(flag):
+                    break
+                time.sleep(0.1)
+            else:
+                print("[WC] Warning: coverage start flag not created by daemon")
         except Exception as e:
             print(f"[WC] Failed to start coverage daemon: {e}")
             self.coverage_daemon_proc = None
 
     def _snapshot_and_stop_coverage_daemon(self, tag: str) -> None:
-        src = self._find_global_coverage_file()
-        runtime_meta_dir = os.path.join(self.work_dir, "symex_runtime", "meta")
-        os.makedirs(runtime_meta_dir, exist_ok=True)
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(tag or "target"))[:160]
-        dst_dir = os.path.join(self.work_dir, "coverage_snapshots")
-        os.makedirs(dst_dir, exist_ok=True)
-        dst = os.path.join(dst_dir, f"coverage_{safe}_{int(time.time())}.cc.json")
-        if os.path.isfile(src):
-            try:
-                shutil.copy2(src, dst)
-                print(f"[WC] Saved coverage snapshot: {dst}")
-            except Exception as e:
-                print(f"[WC] Failed to save coverage snapshot from {src}: {e}")
-        else:
-            print(f"[WC] No global coverage file found at {src}")
-
+        # Stop first so the daemon can flush its last merge pass, then copy the
+        # final report; copying before termination loses the last batch.
         proc = self.coverage_daemon_proc
         if proc and proc.poll() is None:
             try:
@@ -3091,6 +3097,23 @@ class Witcher():
                 except Exception:
                     pass
         self.coverage_daemon_proc = None
+        src = self._find_global_coverage_file()
+        runtime_meta_dir = os.path.join(self.work_dir, "symex_runtime", "meta")
+        os.makedirs(runtime_meta_dir, exist_ok=True)
+        app_tag = os.path.basename(str(getattr(self, "appdir", "") or "").rstrip("/"))
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", app_tag or "target")[:80]
+        dst_dir = os.path.join(self.work_dir, "coverage_snapshots")
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, f"coverage_{safe}_{int(time.time())}.cc.json")
+        if os.path.isfile(src):
+            try:
+                shutil.copy2(src, dst)
+                print(f"[WC] Saved coverage snapshot: {dst}")
+            except Exception as e:
+                print(f"[WC] Failed to save coverage snapshot from {src}: {e}")
+        else:
+            print(f"[WC] No global coverage file found at {src}")
+
         try:
             if self.coverage_daemon_log_fp:
                 self.coverage_daemon_log_fp.close()

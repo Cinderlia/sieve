@@ -137,26 +137,48 @@ class CoverageDaemon:
                 pass
         if not self.appdir:
             self.appdir = "/app"
-        self.appdir_prefix = get_appdir_prefix(self.appdir)
-        self.group_key = get_group_key(self.appdir_prefix)
-        self.cov_dir = os.path.join(COV_DIR, self.group_key)
-        self.global_file = os.path.join(self.cov_dir, f"{self.group_key}.cc.json")
+        # enable_cc.php derives the group key from the executed script's
+        # directory, which need not match appdir, so watch every group dir.
+        self.group_cov: Dict[str, Dict[str, Any]] = {}
         self.running = True
         self.merges = 0
         self.files_processed = 0
 
+    def _group_keys(self):
+        keys = []
+        try:
+            for d in glob.glob(os.path.join(COV_DIR, "*")):
+                if os.path.isdir(d):
+                    keys.append(os.path.basename(d))
+        except Exception:
+            pass
+        keys = sorted(keys)
+        # Only touch the group this campaign writes when appdir resolves to a
+        # full group key; other apps sharing the container keep their data.
+        prefix = get_appdir_prefix(self.appdir)
+        if prefix.count("+") >= 2 and prefix in keys:
+            return [prefix]
+        if prefix.count("+") >= 2:
+            return []
+        return keys
+
+    def _global_for(self, group_key: str) -> str:
+        return os.path.join(COV_DIR, group_key, f"{group_key}.cc.json")
+
     def _status(self, event: str, **extra) -> None:
-        g_exists = os.path.isfile(self.global_file)
-        g_size = os.path.getsize(self.global_file) if g_exists else 0
+        groups: Dict[str, Any] = {}
+        for g in self._group_keys():
+            p = self._global_for(g)
+            exists = os.path.isfile(p)
+            groups[g] = {
+                "exists": bool(exists),
+                "size": int(os.path.getsize(p)) if exists else 0,
+            }
         obj: Dict[str, Any] = {
             "ts": _now(),
             "event": event,
             "cov_root": COV_DIR,
-            "cov_dir": self.cov_dir,
-            "global_file": self.global_file,
-            "global_exists": bool(g_exists),
-            "global_size": int(g_size),
-            "group_key": self.group_key,
+            "groups": groups,
             "appdir": self.appdir,
             "merges": int(self.merges),
             "files_processed": int(self.files_processed),
@@ -171,21 +193,79 @@ class CoverageDaemon:
         self._status("error", error=msg)
 
     def cleanup_globals(self):
-        if os.path.exists(self.cov_dir):
+        for g in self._group_keys():
+            for p in glob.glob(os.path.join(COV_DIR, g, "*.cc.json")):
+                try:
+                    os.remove(p)
+                except Exception as e:
+                    self._error(f"cleanup_failed path={p} error={e}")
+
+    def _merge_all(self) -> bool:
+        merged_any = False
+        for g in self._group_keys():
+            cov_dir = os.path.join(COV_DIR, g)
             try:
-                import shutil
-                shutil.rmtree(self.cov_dir)
+                os.makedirs(cov_dir, exist_ok=True)
+                os.chmod(cov_dir, 0o777)
+            except Exception:
+                continue
+            global_file = self._global_for(g)
+            scattered = [
+                f for f in glob.glob(os.path.join(cov_dir, "*.cc.json"))
+                if os.path.basename(f) != os.path.basename(global_file)
+            ]
+            if not scattered:
+                continue
+            cov = self.group_cov.get(g)
+            if not isinstance(cov, dict):
+                cov = {}
+                if os.path.exists(global_file):
+                    loaded = _load_json_tolerant(global_file)
+                    if isinstance(loaded, dict):
+                        cov = loaded
+            merged_files = 0
+            for f in scattered:
+                delta = _load_json_tolerant(f)
+                if not isinstance(delta, dict):
+                    continue
+                cov = merge_coverage(cov, delta)
+                merged_files += 1
+                try:
+                    os.remove(f)
+                except FileNotFoundError:
+                    pass
+                except Exception as e:
+                    self._error(f"remove_scattered_failed path={f} error={e}")
+            if not merged_files:
+                continue
+            self.group_cov[g] = cov
+            tmp_file = global_file + ".tmp"
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(global_file)) or ".", exist_ok=True)
+                with open(tmp_file, 'w') as jf:
+                    json.dump(cov, jf)
+                os.replace(tmp_file, global_file)
+                self.merges += 1
+                self.files_processed += merged_files
+                merged_any = True
+                self._status("merged", group=g, merged_files=int(merged_files))
             except Exception as e:
-                self._error(f"cleanup_failed cov_dir={self.cov_dir} error={e}")
+                self._error(f"write_global_failed path={global_file} error={e}")
+        return merged_any
 
     def handle_exit(self, signum, frame):
+        # Flush whatever enable_cc.php wrote since the last pass before the
+        # snapshot is taken by the parent process.
+        try:
+            self._merge_all()
+        except Exception as e:
+            self._error(f"final_merge_failed error={e}")
         self._status("exit", signum=int(signum) if signum is not None else None)
         if os.path.exists(START_TEST_FLAG):
             try:
                 os.remove(START_TEST_FLAG)
             except Exception as e:
                 self._error(f"remove_start_flag_failed path={START_TEST_FLAG} error={e}")
-        self.cleanup_globals()
         self.running = False
         sys.exit(0)
 
@@ -194,9 +274,15 @@ class CoverageDaemon:
         signal.signal(signal.SIGTERM, self.handle_exit)
 
         self._status("start")
-        
+
+        # A new campaign starts from a clean coverage view; keep the group
+        # directories themselves so the merged reports stay inspectable.
         self.cleanup_globals()
-        os.makedirs(self.cov_dir, exist_ok=True)
+        os.makedirs(COV_DIR, exist_ok=True)
+        try:
+            os.chmod(COV_DIR, 0o777)
+        except Exception as e:
+            self._error(f"chmod_cov_root_failed path={COV_DIR} error={e}")
 
         try:
             with open(START_TEST_FLAG, "w") as f:
@@ -204,73 +290,16 @@ class CoverageDaemon:
         except Exception as e:
             self._error(f"create_start_flag_failed path={START_TEST_FLAG} error={e}")
 
-        global_cov = {}
-        files_processed = 0
-        merges = 0
-        last_heartbeat = 0.0
+        last_activity = time.time()
 
         while self.running:
-            try:
-                os.makedirs(self.cov_dir, exist_ok=True)
-            except Exception:
-                pass
-            all_files = glob.glob(os.path.join(self.cov_dir, "*.cc.json"))
-            scattered_files = [f for f in all_files if f != self.global_file]
-
-            if not scattered_files:
+            merged_any = self._merge_all()
+            if not merged_any:
                 now = time.time()
-                if now - last_heartbeat >= 60:
-                    last_heartbeat = now
-                    self.merges = merges
-                    self.files_processed = files_processed
+                if now - last_activity >= 60:
+                    last_activity = now
                     self._status("heartbeat")
                 time.sleep(1.5)
-                continue
-
-            files_to_read = scattered_files[:]
-            files_to_delete = []
-            merged_any = False
-            
-            if not global_cov and os.path.exists(self.global_file):
-                try:
-                    loaded = _load_json_tolerant(self.global_file)
-                    if isinstance(loaded, dict):
-                        global_cov = loaded
-                except Exception as e:
-                    self._error(f"load_global_failed path={self.global_file} error={e}")
-
-            for f in files_to_read:
-                try:
-                    delta = _load_json_tolerant(f)
-                    if isinstance(delta, dict):
-                        global_cov = merge_coverage(global_cov, delta)
-                        files_to_delete.append(f)
-                        merged_any = True
-                except Exception as e:
-                    self._error(f"merge_scattered_failed path={f} error={e}")
-
-            if merged_any:
-                tmp_file = self.global_file + ".tmp"
-                try:
-                    os.makedirs(os.path.dirname(os.path.abspath(self.global_file)) or ".", exist_ok=True)
-                    with open(tmp_file, 'w') as jf:
-                        json.dump(global_cov, jf)
-                    os.replace(tmp_file, self.global_file)
-                    merges += 1
-                    files_processed += len(files_to_delete)
-                    self.merges = merges
-                    self.files_processed = files_processed
-                    self._status("merged", merged_files=int(len(files_to_delete)))
-                except Exception as e:
-                    self._error(f"write_global_failed path={self.global_file} error={e}")
-
-            for f in files_to_delete:
-                try:
-                    os.remove(f)
-                except FileNotFoundError:
-                    continue
-                except Exception as e:
-                    self._error(f"remove_scattered_failed path={f} error={e}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

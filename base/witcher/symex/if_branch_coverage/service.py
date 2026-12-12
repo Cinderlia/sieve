@@ -27,21 +27,31 @@ class IfBranchCoverageService:
         self.parent_of, self.children_of = load_ast_edges(self.rels_path)
         self.cc_path = ""
         self.coverage_index = {}
+        self._cc_sig = None
         self.reload_coverage()
 
     def reload_coverage(self) -> None:
         cfg = self.config
         raw = cfg.raw if isinstance(cfg.raw, dict) else {}
         v = raw.get("coverage_json_path") if isinstance(raw.get("coverage_json_path"), str) else ""
-        self.cc_path = v.strip() if v else find_cc_json(self.input_dir)
+        path = v.strip() if v else find_cc_json(self.input_dir)
+        sig = ("", 0, 0)
+        if path and os.path.exists(path):
+            try:
+                st = os.stat(path)
+                sig = (path, float(st.st_mtime), int(st.st_size))
+            except Exception:
+                sig = (path, 0, 0)
+        if sig == self._cc_sig:
+            return
+        self._cc_sig = sig
+        self.cc_path = path
+        self.coverage_index = build_coverage_index(load_coverage(path)) if path else {}
         try:
             import logging
-            logger = logging.getLogger("coverage_skip")
-            logger.info(f"reload_coverage cc_path={self.cc_path}")
+            logging.getLogger("coverage_skip").info(f"reload_coverage cc_path={path}")
         except Exception:
             pass
-        self.coverage_index = build_coverage_index(load_coverage(self.cc_path)) if self.cc_path else {}
-        reset_cache()
 
     def check_if_coverage(self, if_id) -> bool:
         """Return True if the IF's true-branch and false-branch have coverage evidence."""
@@ -68,24 +78,29 @@ class IfBranchCoverageService:
         norm_path = norm_nodes_path(file_path)
         key = f"{norm_path}:{int(if_line)}"
         cached = get_cached_result(key)
-        if cached is not None:
-            return bool(cached)
+        if cached is True:
+            return True
         true_lines, false_lines = get_if_branch_lines(nid, self.nodes, self.children_of)
         true_covered = has_covered_line(self.coverage_index, norm_path, true_lines)
-        if false_lines:
+        # User decision: skip only when both the then and the false branch have
+        # executed; an if without else cannot prove its false side, so never skip.
+        if not false_lines:
+            result = False
+            false_covered = False
+        else:
             false_covered = has_covered_line(self.coverage_index, norm_path, false_lines)
             result = bool(true_covered and false_covered)
-        else:
-            result = bool(true_covered)
-            
+
         try:
             import logging
             logger = logging.getLogger("coverage_skip")
-            logger.info(f"coverage_detail if_id={nid} norm_path={norm_path} line={if_line} true_lines={true_lines} true_covered={true_covered} false_lines={false_lines} false_covered={false_covered if false_lines else 'N/A'} result={result}")
+            if result:
+                logger.info(f"coverage_skip if_id={nid} path={norm_path} line={if_line} true_lines={true_lines} true_covered={true_covered} false_lines={false_lines} false_covered={false_covered}")
         except Exception:
             pass
-            
-        set_cached_result(key, result)
+
+        if result:
+            set_cached_result(key, True)
         return result
 
 
@@ -111,22 +126,20 @@ def reload_if_branch_coverage(config_path: Optional[str] = None) -> None:
         return
 
 
-def check_if_branch_coverage(if_id, config_path: Optional[str] = None) -> bool: 
-    """Convenience wrapper around the default IfBranchCoverageService."""       
+def check_if_branch_coverage(if_id, config_path: Optional[str] = None) -> bool:
+    """Convenience wrapper around the default IfBranchCoverageService."""
     svc = get_service(config_path=config_path)
     res = svc.check_if_coverage(if_id)
     try:
         import logging
-        import os
         logger = logging.getLogger("coverage_skip")
         if not logger.handlers:
-            meta_dir = os.environ.get("WITCHER_SYMEX_META_DIR", "/tmp")
-            log_file = os.path.join(meta_dir, "coverage_skip.log")
+            log_file = os.path.join(getattr(svc.config, "tmp_dir", "") or "/tmp", "coverage_skip.log")
+            os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
             handler = logging.FileHandler(log_file)
             handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
             logger.addHandler(handler)
             logger.setLevel(logging.INFO)
-        logger.info(f"check_if_branch_coverage if_id={if_id} covered={res}")
     except Exception:
         pass
     return res
