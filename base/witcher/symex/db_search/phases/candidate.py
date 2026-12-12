@@ -139,8 +139,33 @@ def run_candidate_lookup_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
             state.candidate_found = True
             break
         if not outcome.query_plans:
-            state.candidate_impossible = True
-            break
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "candidate_empty_query_plans",
+                    "phase": PhaseName.CANDIDATE_LOOKUP,
+                    "round_index": int(round_index),
+                    "completed": bool(outcome.completed),
+                    "abandon": bool(outcome.abandon),
+                    "rationale": str(outcome.rationale or "")[:500],
+                },
+            )
+            if outcome.abandon:
+                state.candidate_impossible = True
+                break
+            continue
+
+    if not state.candidate_found and int(state.candidate_rounds) >= int(runtime_cfg.candidate_round_limit):
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="events",
+            payload={
+                "kind": "candidate_rounds_exhausted",
+                "rounds": int(state.candidate_rounds or 0),
+                "round_limit": int(runtime_cfg.candidate_round_limit),
+            },
+        )
 
     if state.schema_raw_pairs or state.candidate_raw_pairs:
         source_payloads = []

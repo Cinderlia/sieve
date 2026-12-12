@@ -5,6 +5,7 @@ from typing import Tuple
 from .config import DBSearchRuntimeConfig
 from .debug_log import append_jsonl_event, append_runtime_debug_log
 from .models import DBQueryExecution, DBQueryPlan, PhaseName
+from .sql_guard import is_dangerous_sql, is_readonly_query, is_write_query
 from db_query.query_executor import execute_database_query
 
 
@@ -12,23 +13,9 @@ FATAL_DB_RUNTIME_ERRORS = {
     "invalid_db_result",
 }
 
-_BLOCKED_IRREVERSIBLE_SQL_PREFIXES = (
-    "drop ",
-    "alter ",
-    "revoke ",
-)
-
 
 def _is_blocked_irreversible_sql(sql: str) -> bool:
-    text = (sql or "").strip().lower()
-    return any(text.startswith(prefix) for prefix in _BLOCKED_IRREVERSIBLE_SQL_PREFIXES)
-
-
-def is_write_query(sql: str) -> bool:
-    """Return True when the SQL starts with a mutating statement."""
-    text = (sql or "").strip().lower()
-    prefixes = ("insert ", "update ", "delete ", "replace ", "alter ", "drop ", "create ")
-    return any(text.startswith(prefix) for prefix in prefixes)
+    return is_dangerous_sql(sql)
 
 
 def audit_query_plan(plan: DBQueryPlan, *, phase: str) -> Tuple[bool, str]:
@@ -36,12 +23,17 @@ def audit_query_plan(plan: DBQueryPlan, *, phase: str) -> Tuple[bool, str]:
     sql = (plan.sql or "").strip()
     if not sql:
         return False, "empty_sql"
-    if _is_blocked_irreversible_sql(sql):
+    if is_dangerous_sql(sql):
         return False, "irreversible_sql_is_blocked"
-    if is_write_query(sql) and phase != PhaseName.FINALIZE:
-        return False, "write_queries_are_only_allowed_in_finalize"
-    if plan.allow_write and phase != PhaseName.FINALIZE:
-        return False, "allow_write_flag_is_only_valid_in_finalize"
+    if phase != PhaseName.FINALIZE:
+        if plan.allow_write:
+            return False, "allow_write_flag_is_only_valid_in_finalize"
+        if not is_readonly_query(sql):
+            return False, "non_readonly_query_is_only_allowed_in_finalize"
+    elif is_write_query(sql) and not bool(plan.allow_write):
+        # A mutating statement in the finalize phase must be explicitly marked
+        # writable; this keeps the audit trail honest about what runs.
+        return False, "write_query_requires_allow_write"
     return True, "allowed"
 
 

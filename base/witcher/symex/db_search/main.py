@@ -233,6 +233,8 @@ def main(argv: Optional[list] = None) -> int:
     request = build_request_from_args(args)
     state = run_db_search_pipeline(request, config_path=(args.config_path or ""))
     print(json.dumps(summarize_state_for_stdout(state), ensure_ascii=False, indent=2))
+    if str(getattr(state, "fatal_error", "") or "").strip():
+        return 1
     return 0
 
 

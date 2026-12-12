@@ -7,6 +7,25 @@ import time
 from typing import Any, Dict, Optional
 
 
+_MAX_JSONL_BYTES = 32 * 1024 * 1024
+_JSONL_KEEP_BYTES = 8 * 1024 * 1024
+
+
+def _trim_large_file(path: str, max_bytes: int = _MAX_JSONL_BYTES, keep_bytes: int = _JSONL_KEEP_BYTES):
+    """Bound a growing append-only artifact by keeping its most recent tail."""
+    try:
+        if os.path.getsize(path) <= int(max_bytes):
+            return
+        with open(path, "rb") as f:
+            f.seek(-int(keep_bytes), os.SEEK_END)
+            data = f.read()
+        data = data.split(b"\n", 1)[-1]
+        with open(path, "wb") as f:
+            f.write(b"...<truncated earlier events>...\n" + data)
+    except Exception:
+        return
+
+
 def append_runtime_debug_log(*, run_dir: str = "", runtime_dir: str = "", message: str = "") -> str:
     log_dir = ensure_log_dir(run_dir=run_dir, runtime_dir=runtime_dir)
     if not log_dir:
@@ -91,6 +110,7 @@ def append_jsonl_event(*, run_dir: str = "", runtime_dir: str = "", stream: str 
             f.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
     except Exception:
         return ""
+    _trim_large_file(path)
     return path
 
 

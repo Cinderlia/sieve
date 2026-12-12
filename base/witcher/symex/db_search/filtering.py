@@ -200,6 +200,8 @@ def build_filter_prompt(overall_goal: str, phase_goal: str, executions, state: D
                 item["rows"] = rows[:10]
                 item["rows_truncated"] = True
         prompt_blob = json.dumps(round_items, ensure_ascii=False, indent=2)
+    if len(prompt_blob) > _FILTER_MAX_PROMPT_CHARS:
+        prompt_blob = prompt_blob[:_FILTER_MAX_PROMPT_CHARS] + "\n<truncated>"
     lines = []
     lines.append("You are a database query result filter.")
     lines.append("Your task is to filter relevant and useful information from the current round of database query results, based on the overall goal and the current round goal.")
@@ -245,7 +247,10 @@ def build_memory_filter_prompt(overall_goal: str, phase_goal: str, payloads, sta
     lines.append(str(phase_goal or "<EMPTY_PHASE_GOAL>"))
     lines.append("")
     lines.append("Previously filtered database information from earlier rounds:")
-    lines.append(json.dumps(items, ensure_ascii=False, indent=2))
+    blob = json.dumps(items, ensure_ascii=False, indent=2)
+    if len(blob) > _FILTER_MAX_PROMPT_CHARS:
+        blob = blob[:_FILTER_MAX_PROMPT_CHARS] + "\n<truncated>"
+    lines.append(blob)
     lines.append("")
     lines.append("Please output JSON in the following format:")
     lines.append("{")

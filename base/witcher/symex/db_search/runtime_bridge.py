@@ -220,21 +220,26 @@ def allocate_external_seed_id(paths: DBRuntimePaths, *, timeout_sec: float = 10.
         os.makedirs(os.path.dirname(latest_id_path) or ".", exist_ok=True)
         cur = -1
         try:
-            with open(latest_id_path, "a+", encoding="utf-8", errors="replace") as f:
-                f.seek(0)
+            with open(latest_id_path, "r", encoding="utf-8", errors="replace") as f:
                 raw = (f.read() or "").strip()
-                if raw:
-                    cur = int(raw)
-                nxt = int(cur) + 1
-                f.seek(0)
-                f.truncate(0)
+            if raw:
+                cur = int(raw)
+        except FileNotFoundError:
+            cur = -1
+        except Exception:
+            return None
+        try:
+            nxt = int(cur) + 1
+            tmp_path = latest_id_path + ".tmp.%d" % os.getpid()
+            with open(tmp_path, "w", encoding="utf-8", errors="replace") as f:
                 f.write(str(int(nxt)) + "\n")
                 f.flush()
                 try:
                     os.fsync(f.fileno())
                 except Exception:
                     pass
-                return int(nxt)
+            os.replace(tmp_path, latest_id_path)
+            return int(nxt)
         except Exception:
             return None
     finally:

@@ -22,7 +22,26 @@ class DBSearchRuntimeConfig:
     candidate_round_limit: int = 10
     finalize_round_limit: int = 5
     candidate_schema_fallback_limit: int = 1
-    max_seconds: float = 300.0
+    db_search_timeout_sec: float = 300.0
+
+    @property
+    def max_seconds(self) -> float:
+        """Backward-compatible alias for the DB search budget."""
+        return float(self.db_search_timeout_sec)
+
+
+def _read_int(sec, key, default):
+    try:
+        return max(1, int(sec.get(key, default)))
+    except Exception:
+        return int(default)
+
+
+def _read_float(sec, key, default):
+    try:
+        return max(0.0, float(sec.get(key, default)))
+    except Exception:
+        return float(default)
 
 
 def load_db_search_runtime_config(config_path: Optional[str] = None) -> DBSearchRuntimeConfig:
@@ -33,14 +52,15 @@ def load_db_search_runtime_config(config_path: Optional[str] = None) -> DBSearch
     sec = raw.get("db_search") if isinstance(raw, dict) else None
     if not isinstance(sec, dict):
         sec = {}
-    try:
-        max_seconds = float(sec.get("max_seconds", 300.0))
-    except Exception:
-        max_seconds = 300.0
     return DBSearchRuntimeConfig(
         app_config=app_cfg,
         db_config=db_cfg,
-        max_seconds=max(0.0, max_seconds),
+        goal_round_limit=_read_int(sec, "goal_round_limit", 1),
+        schema_round_limit=_read_int(sec, "schema_round_limit", 5),
+        candidate_round_limit=_read_int(sec, "candidate_round_limit", 10),
+        finalize_round_limit=_read_int(sec, "finalize_round_limit", 5),
+        candidate_schema_fallback_limit=_read_int(sec, "candidate_schema_fallback_limit", 1),
+        db_search_timeout_sec=_read_float(sec, "timeout_sec", _read_float(sec, "max_seconds", 300.0)),
     )
 
 

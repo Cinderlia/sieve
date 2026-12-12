@@ -7,12 +7,14 @@ import time
 from analyze_if_line import _resolve_parent_seed_id_info, _write_external_seeds_from_solutions
 from llm_utils.symbolic_runner import load_symbolic_solution_defaults
 
+from ..budget import ensure_budget
 from ..config import DBSearchRuntimeConfig
 from ..debug_log import append_jsonl_event, append_runtime_debug_log
 from ..executor import execute_query_plan, find_fatal_db_execution, is_write_query
 from ..filtering import append_filtered_payload, truncate_execution_pairs
 from ..llm_gateway import build_phase_prompt, parse_phase_outcome, run_text_llm_call
 from ..models import DBQueryExecution, DBQueryPlan, DBSearchState, FilteredQueryPayload, PhaseName, RoundTrace
+from ..sql_guard import is_dangerous_sql
 
 
 class _FinalizeRetrySQLFailure(object):
@@ -24,47 +26,54 @@ class _FinalizeRetrySQLFailure(object):
 from ..runtime_bridge import resolve_db_runtime_paths
 
 
-_FINALIZE_DANGEROUS_SQL_PATTERNS = [
-    re.compile(r"\bDROP\b", re.IGNORECASE),
-    re.compile(r"\bALTER\b", re.IGNORECASE),
-    re.compile(r"\bREVOKE\b", re.IGNORECASE),
-    re.compile(r"\bTRUNCATE\b", re.IGNORECASE),
-    re.compile(r"\bGRANT\b", re.IGNORECASE),
-    re.compile(r"\bSET\s+GLOBAL\b", re.IGNORECASE),
-    re.compile(r"\bKILL\b", re.IGNORECASE),
-    re.compile(r"\bUPDATE\s+mysql\.user\b", re.IGNORECASE),
-    re.compile(r"\bDELETE\s+FROM\s+mysql\.user\b", re.IGNORECASE),
-    re.compile(r"\bINSERT\s+INTO\s+mysql\.user\b", re.IGNORECASE),
-    re.compile(r"\bREPLACE\s+INTO\s+mysql\.user\b", re.IGNORECASE),
-    re.compile(r"\bCREATE\s+USER\b", re.IGNORECASE),
-    re.compile(r"\bALTER\s+USER\b", re.IGNORECASE),
-    re.compile(r"\bDROP\s+USER\b", re.IGNORECASE),
-    re.compile(r"\bRENAME\s+USER\b", re.IGNORECASE),
-    re.compile(r"\bSET\s+PASSWORD\b", re.IGNORECASE),
-    re.compile(r"\bGRANT\s+ALL\s+PRIVILEGES\b", re.IGNORECASE),
-]
-
-
 def _is_finalize_dangerous_sql(sql: str) -> bool:
-    sql_s = str(sql or "").strip()
-    if not sql_s:
-        return False
-    for pattern in _FINALIZE_DANGEROUS_SQL_PATTERNS:
-        if pattern.search(sql_s):
-            return True
-    return False
+    return is_dangerous_sql(sql)
+
+
+def _filter_undo_sql_values(raw_undo) -> list:
+    """Normalize and filter undo_sql values; dangerous statements are dropped."""
+    if isinstance(raw_undo, str):
+        candidates = [raw_undo]
+    elif isinstance(raw_undo, (list, tuple)):
+        candidates = list(raw_undo)
+    else:
+        return []
+    out = []
+    for item in candidates:
+        text = str(item or "").strip()
+        if not text or _is_finalize_dangerous_sql(text):
+            continue
+        out.append(text)
+    return out
 
 
 def _filter_finalize_solution_sqls(solution: dict) -> dict:
+    """Drop a solution when its SQL is dangerous; filter its undo_sql as well."""
     if not isinstance(solution, dict):
         return {}
     out = dict(solution)
+    dropped_sql = False
     sql_value = out.get("SQL")
     if isinstance(sql_value, str):
-        out["SQL"] = "" if _is_finalize_dangerous_sql(sql_value) else sql_value
+        if sql_value.strip() and _is_finalize_dangerous_sql(sql_value):
+            dropped_sql = True
     elif isinstance(sql_value, (list, tuple)):
-        filtered = [item for item in sql_value if not _is_finalize_dangerous_sql(str((item if not isinstance(item, dict) else item.get("sql")) or ""))]
+        filtered = []
+        for item in sql_value:
+            text = str((item if not isinstance(item, dict) else item.get("sql")) or "")
+            if not text.strip():
+                continue
+            if _is_finalize_dangerous_sql(text):
+                dropped_sql = True
+                continue
+            filtered.append(item)
         out["SQL"] = filtered
+        if sql_value and not filtered:
+            dropped_sql = True
+    if dropped_sql:
+        return {}
+    if "undo_sql" in out:
+        out["undo_sql"] = _filter_undo_sql_values(out.get("undo_sql"))
     return out
 
 
@@ -78,8 +87,10 @@ def _filter_finalize_db_actions(db_actions):
     return out
 
 
-def _query_allowed_in_finalize(state: DBSearchState) -> bool:
-    return (int(state.finalize_rounds) + 1) <= 3
+def _query_allowed_in_finalize(state: DBSearchState, runtime_cfg: DBSearchRuntimeConfig) -> bool:
+    """Allow queries in every round except the final one, which must emit output."""
+    limit = int(getattr(runtime_cfg, "finalize_round_limit", 1) or 1)
+    return (int(state.finalize_rounds) + 1) < limit
 
 
 def _load_parent_seed_meta(state: DBSearchState) -> dict:
@@ -133,10 +144,25 @@ def _archive_sql_mutations(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchSt
         if sql:
             sqls.append(sql)
     undo_sql_list = []
+    dropped_undo = []
     for item in (undo_sqls or []):
         sql = str(item or "").strip()
-        if sql:
-            undo_sql_list.append(sql)
+        if not sql:
+            continue
+        if _is_finalize_dangerous_sql(sql):
+            dropped_undo.append(sql)
+            continue
+        undo_sql_list.append(sql)
+    if dropped_undo:
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="events",
+            payload={
+                "kind": "finalize_undo_sql_dropped_dangerous",
+                "dropped_count": len(dropped_undo),
+                "dropped_sqls": dropped_undo[:20],
+            },
+        )
     if not sqls:
         return []
     log_dir = _resolve_sql_log_dir(runtime_cfg, state)
@@ -209,21 +235,26 @@ def _extract_solution_sqls(solution: dict) -> list:
 
 def _build_finalize_solutions(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState, outcome):
     solutions = []
+    dropped = 0
     for item in outcome.output_solutions or []:
         if isinstance(item, dict):
             filtered = _filter_finalize_solution_sqls(dict(item))
-            if isinstance(filtered, dict):
+            if isinstance(filtered, dict) and filtered:
                 solutions.append(filtered)
+            else:
+                dropped += 1
     if not solutions and isinstance(outcome.output_patch, dict) and outcome.output_patch:
         filtered = _filter_finalize_solution_sqls(dict(outcome.output_patch))
-        if isinstance(filtered, dict):
+        if isinstance(filtered, dict) and filtered:
             solutions.append(filtered)
+        else:
+            dropped += 1
     filtered_db_actions = _filter_finalize_db_actions(outcome.db_actions or [])
     if not solutions and filtered_db_actions:
         sqls = [str(plan.sql or "").strip() for plan in filtered_db_actions if str(plan.sql or "").strip()]
         if sqls:
             solutions.append({"SQL": sqls})
-    return [dict(item) for item in solutions if isinstance(item, dict)]
+    return [dict(item) for item in solutions if isinstance(item, dict)], dropped
 
 
 def _write_external_seeds_for_finalize(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState, solutions):
@@ -331,6 +362,7 @@ def run_finalize_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState)
     """Run finalize rounds that either request more data or emit final output."""
     while state.finalize_rounds < int(runtime_cfg.finalize_round_limit) and not state.output_ready:
         round_index = int(state.finalize_rounds) + 1
+        ensure_budget("finalize_round_%d" % int(round_index))
         append_runtime_debug_log(
             run_dir=state.run_dir,
             message="finalize round %02d start" % int(round_index),
@@ -345,7 +377,7 @@ def run_finalize_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState)
         )
         outcome = parse_phase_outcome(response_text, phase=PhaseName.FINALIZE)
 
-        query_allowed = _query_allowed_in_finalize(state)
+        query_allowed = _query_allowed_in_finalize(state, runtime_cfg)
         executions = []
         filtered_payloads = []
         if bool(outcome.abandon):
@@ -430,7 +462,17 @@ def run_finalize_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState)
         )
 
         if outcome.output_solutions or (isinstance(outcome.output_patch, dict) and outcome.output_patch) or outcome.db_actions:
-            solutions = _build_finalize_solutions(runtime_cfg, state, outcome)
+            solutions, dropped_solutions = _build_finalize_solutions(runtime_cfg, state, outcome)
+            if dropped_solutions:
+                append_jsonl_event(
+                    run_dir=state.run_dir,
+                    stream="events",
+                    payload={
+                        "kind": "finalize_solutions_dropped_dangerous_sql",
+                        "round_index": int(round_index),
+                        "dropped_count": int(dropped_solutions),
+                    },
+                )
             outcome.db_actions = _filter_finalize_db_actions(outcome.db_actions or [])
             action_executions = _execute_finalize_solution_sqls(runtime_cfg, state, solutions)
             executions.extend(action_executions)
@@ -488,6 +530,18 @@ def run_finalize_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState)
                 continue
             external_seed_records = _write_external_seeds_for_finalize(runtime_cfg, state, solutions)
             external_seed_paths = [str((item or {}).get("seed_path") or "") for item in (external_seed_records or []) if str((item or {}).get("seed_path") or "").strip()]
+            if outcome.db_actions:
+                append_jsonl_event(
+                    run_dir=state.run_dir,
+                    stream="events",
+                    payload={
+                        "kind": "finalize_db_actions_skipped",
+                        "round_index": int(round_index),
+                        "skipped_count": len(outcome.db_actions),
+                        "skipped_sqls": [str(getattr(item, "sql", "") or "") for item in outcome.db_actions][:20],
+                        "reason": "solutions_present",
+                    },
+                )
             sql_log_paths = []
             external_seed_by_index = {}
             for item in external_seed_records or []:
@@ -536,8 +590,40 @@ def run_finalize_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState)
             state.final_output["external_seed_paths"] = list(external_seed_paths or [])
             break
         if not query_allowed:
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "finalize_last_round_no_output",
+                    "round_index": int(round_index),
+                    "round_limit": int(runtime_cfg.finalize_round_limit),
+                },
+            )
             break
         if not outcome.query_plans:
-            break
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "finalize_empty_query_plans",
+                    "round_index": int(round_index),
+                    "completed": bool(outcome.completed),
+                    "abandon": bool(outcome.abandon),
+                    "rationale": str(outcome.rationale or "")[:500],
+                },
+            )
+            if outcome.completed:
+                break
+            continue
 
+    if not state.output_ready and not state.fatal_error:
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="events",
+            payload={
+                "kind": "finalize_no_output",
+                "rounds": int(state.finalize_rounds or 0),
+                "round_limit": int(runtime_cfg.finalize_round_limit),
+            },
+        )
     return state

@@ -107,7 +107,29 @@ def run_schema_discovery_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
             state.schema_identified = True
             break
         if not outcome.query_plans:
-            break
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "schema_empty_query_plans",
+                    "phase": PhaseName.SCHEMA_DISCOVERY,
+                    "round_index": int(round_index),
+                    "completed": bool(outcome.completed),
+                    "rationale": str(outcome.rationale or "")[:500],
+                },
+            )
+            continue
+
+    if not state.schema_identified and int(state.schema_rounds) >= int(runtime_cfg.schema_round_limit):
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="events",
+            payload={
+                "kind": "schema_rounds_exhausted",
+                "rounds": int(state.schema_rounds or 0),
+                "round_limit": int(runtime_cfg.schema_round_limit),
+            },
+        )
 
     if state.schema_raw_pairs:
         payload = FilteredQueryPayload(

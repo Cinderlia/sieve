@@ -116,7 +116,7 @@ def _parse_json_best_effort(text: str):
     return None
 
 
-def _goal_response_has_valid_json(text: str) -> bool:
+def _phase_response_has_valid_json(text: str) -> bool:
     obj = _parse_json_best_effort(text)
     return isinstance(obj, dict)
 
@@ -262,9 +262,6 @@ def _format_input_snapshot(snapshot: ExternalInputSnapshot) -> str:
     lines.append("POST:")
     lines.append(snapshot.raw_post_block or "<EMPTY>")
     lines.append("")
-    lines.append("COOKIE:")
-    lines.append(snapshot.raw_cookie_block or "<EMPTY>")
-    lines.append("")
     lines.append("SESSION:")
     lines.append(snapshot.raw_session_block or "<EMPTY>")
     return "\n".join(lines).strip()
@@ -306,8 +303,8 @@ def run_text_llm_call(
                 temperature=temperature,
                 max_attempts=3,
                 call_timeout_s=getattr(client, "timeout_s", None) if client is not None else None,
-                response_validator=_goal_response_has_valid_json,
-                response_validator_name="db_search_goal_response_has_valid_json",
+                response_validator=_phase_response_has_valid_json,
+                response_validator_name="db_search_phase_response_has_valid_json",
             )
         )
     except Exception as ex:

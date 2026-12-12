@@ -5,7 +5,7 @@ import re
 import sys
 from typing import Optional
 
-from runtime_bridge import resolve_db_runtime_paths, ensure_db_runtime_layout, allocate_external_seed_id
+from .runtime_bridge import resolve_db_runtime_paths, ensure_db_runtime_layout, allocate_external_seed_id
 
 
 _ID_RE = re.compile(r"^id:(\d+)")

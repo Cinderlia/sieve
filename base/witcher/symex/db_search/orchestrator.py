@@ -21,8 +21,6 @@ def initialize_db_search_state(request: DBSearchRequest, runtime_cfg: DBSearchRu
     state.context = request.context
     state.schema_round_limit = int(runtime_cfg.schema_round_limit)
     state.candidate_schema_fallback_limit = int(runtime_cfg.candidate_schema_fallback_limit)
-    state.todo_notes.append("TODO: wire transaction-aware rollback daemon into standalone runner")
-    state.todo_notes.append("TODO: persist per-round prompts, responses, and filtered DB payloads")
     request.run_dir = build_db_search_run_dir(runtime_cfg, request.run_dir)
     state.run_dir = request.run_dir or ""
     append_jsonl_event(
@@ -70,6 +68,12 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
         idx = run_norm.find(marker)
         if idx >= 0:
             work_dir = run_norm[:idx].rstrip("\\/")
+    if not work_dir:
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="events",
+            payload={"kind": "db_search_work_dir_unresolved", "run_dir": str(state.run_dir or "")},
+        )
     if work_dir:
         try:
             recover_daemon = start_db_recover_daemon(runtime_cfg, work_dir)
@@ -84,7 +88,7 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
                 },
             )
     try:
-        set_budget(float(getattr(runtime_cfg, "max_seconds", 0.0) or 0.0))
+        set_budget(float(getattr(runtime_cfg, "db_search_timeout_sec", 0.0) or 0.0))
         if interrupted["flag"]:
             raise KeyboardInterrupt(interrupted["signal"] or "interrupt")
         ensure_budget("goal_abstraction")

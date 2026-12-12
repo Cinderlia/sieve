@@ -64,11 +64,15 @@ def load_db_query_config_from_raw(raw_cfg: Dict[str, Any]) -> DBQueryConfig:
 
 
 def _is_readonly_query(query: str) -> bool:
-    q = (query or "").strip().lstrip("(").strip().lower()
-    if not q:
-        return False
-    prefixes = ("select ", "show ", "describe ", "desc ", "explain ", "with ")
-    return any(q.startswith(p) for p in prefixes)
+    try:
+        from db_search.sql_guard import is_readonly_query as _guard_is_readonly
+        return bool(_guard_is_readonly(query))
+    except Exception:
+        q = (query or "").strip().lstrip("(").strip().lower()
+        if not q:
+            return False
+        prefixes = ("select ", "show ", "describe ", "desc ", "explain ")
+        return any(q.startswith(p) for p in prefixes)
 
 
 def _trim_cell(v: Any, max_len: int = 512) -> Any:
@@ -143,6 +147,14 @@ def execute_database_query(query: str, cfg: DBQueryConfig, *, allow_write: bool 
             autocommit=True,
         )
         cursor = conn.cursor()
+        if _is_readonly_query(sql):
+            # Bound server-side execution time for read queries.  Old MySQL
+            # versions reject this variable; ignore that case and rely on the
+            # socket read timeout instead.
+            try:
+                cursor.execute("SET SESSION MAX_EXECUTION_TIME=%d" % (int(cfg.query_timeout_sec) * 1000))
+            except Exception:
+                pass
         if params is None:
             cursor.execute(sql)
         else:
@@ -202,3 +214,72 @@ def db_query_result_to_text(result: Dict[str, Any]) -> str:
         return json.dumps(result if isinstance(result, dict) else {}, ensure_ascii=False, indent=2)
     except Exception:
         return str(result)
+
+
+def execute_write_transaction(statements: Sequence[str], cfg: DBQueryConfig) -> Dict[str, Any]:
+    """Execute DML statements in a single all-or-nothing transaction.
+
+    Callers must validate the statements first; this helper only guarantees
+    atomicity (rollback on any failure) and connection cleanup.
+    """
+    sqls = [str(item or "").strip() for item in (statements or []) if str(item or "").strip()]
+    if not sqls:
+        return {"ok": True, "executed": [], "affected_rows": 0}
+    if (cfg.engine or "").strip().lower() != "mysql":
+        return {"ok": False, "error": "unsupported_engine", "engine": cfg.engine, "executed": []}
+    conn = None
+    cursor = None
+    executed: List[str] = []
+    affected = 0
+    try:
+        try:
+            import pymysql  # type: ignore
+        except Exception:
+            return {"ok": False, "error": "pymysql_not_installed", "executed": []}
+        conn = pymysql.connect(
+            host=cfg.host,
+            port=int(cfg.port),
+            user=cfg.username,
+            password=cfg.password,
+            database=cfg.database if cfg.database else None,
+            connect_timeout=int(cfg.connect_timeout_sec),
+            read_timeout=int(cfg.query_timeout_sec),
+            write_timeout=int(cfg.query_timeout_sec),
+            charset="utf8mb4",
+            autocommit=False,
+        )
+        cursor = conn.cursor()
+        for sql in sqls:
+            cursor.execute(sql)
+            executed.append(sql)
+            affected += int(getattr(cursor, "rowcount", 0) or 0)
+        conn.commit()
+        return {"ok": True, "executed": list(executed), "affected_rows": int(affected)}
+    except Exception as ex:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        code = _extract_mysql_error_code(ex)
+        out: Dict[str, Any] = {
+            "ok": False,
+            "error": str(ex),
+            "executed": list(executed),
+            "rolled_back": True,
+            "retryable": code not in _NON_RETRYABLE_MYSQL_ERROR_CODES,
+        }
+        if code:
+            out["error_code"] = int(code)
+        return out
+    finally:
+        try:
+            if cursor is not None:
+                cursor.close()
+        except Exception:
+            pass
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass

@@ -1,9 +1,10 @@
 """Cooperative wall-clock budget shared by the DB exploration phases (S61)."""
 
+import threading
 import time
 from typing import Optional
 
-_DEADLINE = {"value": None}
+_LOCAL = threading.local()
 
 
 class DBBudgetExceeded(RuntimeError):
@@ -18,24 +19,27 @@ class DBBudgetExceeded(RuntimeError):
         )
 
 
-def set_budget(seconds: float) -> None:
-    """Start a budget window; ``seconds <= 0`` disables the budget."""
+def set_budget(seconds: float, slack_seconds: float = 0.0) -> None:
+    """Start a budget window for the current thread; ``seconds <= 0`` disables it."""
     try:
         sec = float(seconds)
+        slack = float(slack_seconds or 0.0)
     except Exception:
         sec = 0.0
+        slack = 0.0
     if sec > 0:
-        _DEADLINE["value"] = (time.monotonic() + sec, sec)
+        total = sec + max(0.0, slack)
+        _LOCAL.deadline = (time.monotonic() + total, sec)
     else:
-        _DEADLINE["value"] = None
+        _LOCAL.deadline = None
 
 
 def clear_budget() -> None:
-    _DEADLINE["value"] = None
+    _LOCAL.deadline = None
 
 
 def remaining_seconds() -> Optional[float]:
-    v = _DEADLINE.get("value")
+    v = getattr(_LOCAL, "deadline", None)
     if not v:
         return None
     deadline, _ = v
@@ -45,4 +49,5 @@ def remaining_seconds() -> Optional[float]:
 def ensure_budget(stage: str) -> None:
     left = remaining_seconds()
     if left is not None and left <= 0:
-        raise DBBudgetExceeded(stage, _DEADLINE["value"][1])
+        _deadline = getattr(_LOCAL, "deadline", None) or (0.0, 0.0)
+        raise DBBudgetExceeded(stage, _deadline[1])
