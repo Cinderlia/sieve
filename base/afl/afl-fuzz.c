@@ -227,6 +227,9 @@ static u8* seed_env_parent_dir;
 static u8* seed_env_child_dir;
 static u8* current_seed_env_id;
 static u8  current_seed_env_from_parent;
+static u8  seed_env_defaults_captured;
+static char** seed_env_touched;
+static u32 seed_env_touched_cnt;
 
 struct queue_entry;
 
@@ -1053,60 +1056,84 @@ static void stop_forkserver(void) {
 
 }
 
+static void seed_env_touch(const char* key) {
+
+  u32 i;
+
+  if (!key || !*key) return;
+
+  for (i = 0; i < seed_env_touched_cnt; i++)
+    if (!strcmp(seed_env_touched[i], key)) return;
+
+  seed_env_touched = ck_realloc(seed_env_touched,
+      (seed_env_touched_cnt + 1) * sizeof(char*));
+  seed_env_touched[seed_env_touched_cnt] = (char*)ck_strdup((u8*)key);
+  seed_env_touched_cnt++;
+
+}
+
+static u8 seed_env_defaults_has(const char* key) {
+
+  u32 i;
+
+  for (i = 0; i < seed_env_defaults_cnt; i++)
+    if (!strcmp((char*)seed_env_defaults[i].key, key)) return 1;
+
+  return 0;
+
+}
+
+static void clear_seed_env_touched(void) {
+
+  u32 i;
+
+  for (i = 0; i < seed_env_touched_cnt; i++)
+    ck_free(seed_env_touched[i]);
+  ck_free(seed_env_touched);
+  seed_env_touched = NULL;
+  seed_env_touched_cnt = 0;
+
+}
+
 static void capture_seed_env_defaults(void) {
 
-  u8* raw = (u8*)getenv("WC_SEED_ENV_KEYS");
-  u8* dup;
-  u8* cursor;
+  extern char** environ;
+  char** entry;
 
-  if (!raw || !*raw || seed_env_defaults_cnt) return;
+  if (seed_env_defaults_captured) return;
+  seed_env_defaults_captured = 1;
 
-  dup = ck_strdup(raw);
-  cursor = dup;
+  for (entry = environ; entry && *entry; entry++) {
 
-  while (cursor && *cursor) {
-
-    u8* next = (u8*)strchr((char*)cursor, ',');
+    u8* eq;
     u8* key;
-    u8* end;
-    u8* val;
+    size_t key_len;
 
-    if (next) *next = 0;
+    eq = (u8*)strchr(*entry, '=');
+    if (!eq || eq == (u8*)*entry) continue;
 
-    while (*cursor == ' ' || *cursor == '\t') cursor++;
-    key = cursor;
-    end = key + strlen((char*)key);
-    while (end > key && (end[-1] == ' ' || end[-1] == '\t')) *(--end) = 0;
+    key_len = (size_t)(eq - (u8*)*entry);
+    key = ck_alloc(key_len + 1);
+    memcpy(key, *entry, key_len);
+    key[key_len] = 0;
 
-    if (*key) {
-
-      seed_env_defaults = ck_realloc(seed_env_defaults,
-          (seed_env_defaults_cnt + 1) * sizeof(struct seed_env_default));
-      seed_env_defaults[seed_env_defaults_cnt].key = ck_strdup(key);
-      val = (u8*)getenv((char*)key);
-      if (val) {
-        seed_env_defaults[seed_env_defaults_cnt].value = ck_strdup(val);
-        seed_env_defaults[seed_env_defaults_cnt].present = 1;
-      } else {
-        seed_env_defaults[seed_env_defaults_cnt].value = NULL;
-        seed_env_defaults[seed_env_defaults_cnt].present = 0;
-      }
-      seed_env_defaults_cnt++;
-
-    }
-
-    if (!next) break;
-    cursor = next + 1;
+    seed_env_defaults = ck_realloc(seed_env_defaults,
+        (seed_env_defaults_cnt + 1) * sizeof(struct seed_env_default));
+    seed_env_defaults[seed_env_defaults_cnt].key = key;
+    seed_env_defaults[seed_env_defaults_cnt].value = ck_strdup(eq + 1);
+    seed_env_defaults[seed_env_defaults_cnt].present = 1;
+    seed_env_defaults_cnt++;
 
   }
-
-  ck_free(dup);
 
 }
 
 static void restore_default_seed_env(void) {
 
   u32 i;
+
+  capture_seed_env_defaults();
+
   for (i = 0; i < seed_env_defaults_cnt; i++) {
     if (seed_env_defaults[i].present)
       setenv((char*)seed_env_defaults[i].key,
@@ -1114,6 +1141,16 @@ static void restore_default_seed_env(void) {
     else
       unsetenv((char*)seed_env_defaults[i].key);
   }
+
+  /* Keys introduced by a previous profile but absent from the startup
+     snapshot must go away as well, so the next profile is always applied
+     on top of the snapshot instead of accumulating. */
+
+  for (i = 0; i < seed_env_touched_cnt; i++)
+    if (!seed_env_defaults_has((char*)seed_env_touched[i]))
+      unsetenv(seed_env_touched[i]);
+
+  clear_seed_env_touched();
 
 }
 
@@ -1151,6 +1188,20 @@ static u8 apply_seed_env_file(u8* dir_path, u8* env_id, u32* set_cnt,
     return 0;
   }
 
+  /* Validate the whole file before applying anything, so that a malformed
+     profile cannot leave the environment half updated. */
+
+  while (fgets(line, sizeof(line), fp)) {
+    if (!strchr(line, '\n') && !feof(fp)) {
+      if (fail_reason && fail_reason_sz)
+        snprintf(fail_reason, fail_reason_sz, "line_too_long");
+      fclose(fp);
+      ck_free(path);
+      return 0;
+    }
+  }
+  rewind(fp);
+
   while (fgets(line, sizeof(line), fp)) {
 
     char* eq;
@@ -1177,6 +1228,7 @@ static u8 apply_seed_env_file(u8* dir_path, u8* env_id, u32* set_cnt,
                    key, strerror(errno));
       } else {
         if (set_cnt) (*set_cnt)++;
+        seed_env_touch(key);
       }
       append_env_change_summary(summary, summary_sz, key, val, 0);
       got = getenv(key);
@@ -1190,6 +1242,7 @@ static u8 apply_seed_env_file(u8* dir_path, u8* env_id, u32* set_cnt,
                    cur, strerror(errno));
       } else {
         if (unset_cnt) (*unset_cnt)++;
+        seed_env_touch(cur);
       }
       append_env_change_summary(summary, summary_sz, cur, NULL, 1);
       if (getenv(cur)) {
@@ -1262,7 +1315,9 @@ static void select_seed_env_profile(char** argv, u8* env_id, u8 allow_parent_loo
 
   capture_seed_env_defaults();
 
-  if (!wanted_env && !current_seed_env_id) {
+  if (!wanted_env) {
+    /* No environment change requested: keep the current environment.  A later
+       env-bearing seed rebuilds it from the startup snapshot anyway. */
     current_seed_env_from_parent = 0;
     return;
   }

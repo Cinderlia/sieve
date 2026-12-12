@@ -1621,6 +1621,96 @@ def _resolve_seed_env_parent_dir(cfg) -> str:
     return os.path.abspath(os.path.join(cfg.base_dir, "..", "seed_env_profiles", "parent"))
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_KEY_BLOCKED_PREFIXES = ("LD_", "WC_", "AFL_")
+_ENV_KEY_BLOCKED_EXACT = {
+    "PATH", "IFS", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS",
+    "CDPATH", "GLOBIGNORE",
+}
+_ENV_VALUE_MAX_LEN = 8000
+
+
+def _sanitize_env_change_map(
+    env_change_map: Dict[str, object],
+    *,
+    logger: Optional[Logger],
+    seq: int,
+    solution_index: int,
+) -> Dict[str, Optional[str]]:
+    """Drop environment keys and values that could derail the fuzzer.
+
+    Only keys that can break execution (loader hooks, shell internals, our own
+    instrumentation variables) are refused, so this stays a safety net rather
+    than a strict allow-list.
+    """
+    cleaned: Dict[str, Optional[str]] = {}
+    if not isinstance(env_change_map, dict):
+        return cleaned
+    for raw_key, raw_value in env_change_map.items():
+        key = str(raw_key).strip()
+        upper = key.upper()
+        if not _ENV_KEY_RE.match(key):
+            if logger is not None:
+                try:
+                    logger.warning(
+                        "external_seed_env_key_rejected",
+                        seq=int(seq),
+                        solution_index=int(solution_index),
+                        key=key,
+                        reason="invalid_key",
+                    )
+                except Exception:
+                    pass
+            continue
+        if upper in _ENV_KEY_BLOCKED_EXACT or any(
+            upper.startswith(prefix) for prefix in _ENV_KEY_BLOCKED_PREFIXES
+        ):
+            if logger is not None:
+                try:
+                    logger.warning(
+                        "external_seed_env_key_rejected",
+                        seq=int(seq),
+                        solution_index=int(solution_index),
+                        key=key,
+                        reason="blocked_key",
+                    )
+                except Exception:
+                    pass
+            continue
+        if raw_value is None:
+            cleaned[key] = None
+            continue
+        value = str(raw_value)
+        if "\x00" in value or "\n" in value or "\r" in value:
+            if logger is not None:
+                try:
+                    logger.warning(
+                        "external_seed_env_value_rejected",
+                        seq=int(seq),
+                        solution_index=int(solution_index),
+                        key=key,
+                        reason="invalid_value",
+                    )
+                except Exception:
+                    pass
+            continue
+        if len(value) > _ENV_VALUE_MAX_LEN:
+            if logger is not None:
+                try:
+                    logger.warning(
+                        "external_seed_env_value_rejected",
+                        seq=int(seq),
+                        solution_index=int(solution_index),
+                        key=key,
+                        reason="value_too_long",
+                    )
+                except Exception:
+                    pass
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
 def _write_seed_env_profile(
     *,
     cfg,
@@ -1643,11 +1733,16 @@ def _write_seed_env_profile(
     try:
         with open(tmp_path, "w", encoding="utf-8", errors="replace") as wf:
             for key in sorted(str(k).strip() for k in env_change_map.keys() if str(k).strip()):
+                if not _ENV_KEY_RE.match(key):
+                    continue
                 value = env_change_map.get(key)
                 if value is None:
                     wf.write("%s\n" % key)
                 else:
-                    wf.write("%s=%s\n" % (key, str(value)))
+                    text = str(value)
+                    if "\x00" in text or "\n" in text or "\r" in text:
+                        continue
+                    wf.write("%s=%s\n" % (key, text))
         os.replace(tmp_path, out_path)
         return out_path
     except Exception:
@@ -1741,7 +1836,42 @@ def _materialize_solution_file_payloads(
     return sol2, created_paths
 
 
-def _solution_to_afl_seed_bytes(solution: dict, *, defaults: Optional[dict]) -> Optional[bytes]:
+def _read_current_seed_bytes() -> Optional[bytes]:
+    """Return the seed of the trace currently being analyzed, if reachable."""
+    candidates: List[str] = []
+    input_dir = str(os.environ.get("WC_TRACE_INPUT_DIR") or "").strip()
+    if input_dir:
+        candidates.append(os.path.join(input_dir, "seed.bin"))
+    candidates.append(os.path.join(os.getcwd(), "input", "seed.bin"))
+    for path in candidates:
+        try:
+            if os.path.isfile(path):
+                with open(path, "rb") as rf:
+                    return rf.read()
+        except Exception:
+            continue
+    return None
+
+
+def _split_afl_seed_request_bytes(data: Optional[bytes]) -> Optional[Tuple[str, str, str]]:
+    if not data:
+        return None
+    parts = bytes(data).split(b"\x00")
+    if len(parts) < 3:
+        return None
+    return (
+        parts[0].decode("utf-8", errors="replace"),
+        parts[1].decode("utf-8", errors="replace"),
+        parts[2].decode("utf-8", errors="replace"),
+    )
+
+
+def _solution_to_afl_seed_bytes(
+    solution: dict,
+    *,
+    defaults: Optional[dict],
+    base_seed_bytes: Optional[bytes] = None,
+) -> Optional[bytes]:
     sol = solution if isinstance(solution, dict) else {}
     norm: Dict[str, object] = {}
     for k, v in sol.items():
@@ -1808,6 +1938,13 @@ def _solution_to_afl_seed_bytes(solution: dict, *, defaults: Optional[dict]) -> 
     cookie = (cookie or "").replace("\x00", "")
     get_value = (get_value or "").replace("\x00", "")
     post_value = (post_value or "").replace("\x00", "")
+    if not cookie and not get_value and not post_value and base_seed_bytes:
+        parsed = _split_afl_seed_request_bytes(base_seed_bytes)
+        if parsed is not None:
+            cookie, get_value, post_value = parsed
+            cookie = (cookie or "").replace("\x00", "")
+            get_value = (get_value or "").replace("\x00", "")
+            post_value = (post_value or "").replace("\x00", "")
     if sess_id:
         cid = str(sess_id).strip()
         if cid:
@@ -2077,6 +2214,7 @@ def _write_external_seeds_from_solutions(
     post_enabled = bool((seed_kind_flags or {}).get("POST", True))
     sql_enabled = bool((seed_kind_flags or {}).get("SQL", True))
     file_enabled = bool((seed_kind_flags or {}).get("FILE", True))
+    base_seed_bytes = _read_current_seed_bytes()
     seed_records: List[Dict[str, object]] = []
     wrote: List[str] = []
     for i, sol in enumerate(solutions or []):
@@ -2108,6 +2246,13 @@ def _write_external_seeds_from_solutions(
         env_marker_map = _env_change_map_from_solution(original_solution_snapshot, defaults=current_defaults) if env_enabled else {}
         effective_env_map = _apply_env_solution_to_defaults(original_solution_snapshot, defaults=current_defaults) if env_enabled else _env_defaults_to_map(defaults)
         env_change_map = _diff_env_maps(_env_defaults_to_map(defaults), effective_env_map) if env_enabled else {}
+        if env_change_map:
+            env_change_map = _sanitize_env_change_map(
+                env_change_map,
+                logger=logger,
+                seq=int(seq),
+                solution_index=int(i),
+            )
         env_id = ("%06d" % int(sid)) if env_change_map else ""
         if logger is not None:
             try:
@@ -2158,7 +2303,11 @@ def _write_external_seeds_from_solutions(
             created_file_paths = []
         if env_enabled and env_id:
             sol2["_WC_ENV_ID"] = env_id
-        data = _solution_to_afl_seed_bytes(sol2, defaults=defaults)
+        data = _solution_to_afl_seed_bytes(
+            sol2,
+            defaults=defaults,
+            base_seed_bytes=base_seed_bytes if env_id else None,
+        )
         if logger is not None:
             try:
                 debug_fields = _seed_generation_debug_fields(sol if isinstance(sol, dict) else {}, sol2, sess_file_path, created_file_paths)
