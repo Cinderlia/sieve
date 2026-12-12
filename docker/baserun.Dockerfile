@@ -64,7 +64,10 @@ RUN echo 'workon sieve' >> /home/sv/.bashrc
 RUN curl -o- https://raw.githubusercontent.com/creationix/nvm/v0.34.0/install.sh | bash
 RUN echo 'export NVM_DIR=$HOME/.nvm; . $NVM_DIR/nvm.sh; . $NVM_DIR/bash_completion' >> /home/sv/.bashrc
 ENV NVM_DIR /home/sv/.nvm
-RUN . $NVM_DIR/nvm.sh && nvm install 16
+RUN . $NVM_DIR/nvm.sh && nvm install 16 \
+ && nvm alias default 16 \
+ && sudo ln -sf "$(nvm which default)" /usr/local/bin/node \
+ && sudo ln -sf "$(dirname "$(nvm which default)")/npm" /usr/local/bin/npm
 #RUN sudo mkdir /node_modules && sudo chown sv:sv /node_modules && sudo apt-get install -y npm
 RUN sudo apt-get install -y npm libgbm-dev
 RUN . $NVM_DIR/nvm.sh && npm install puppeteer@12.0.1 cheerio@1.0.0-rc.12
@@ -99,7 +102,9 @@ RUN usermod -a -G www-data sv
 COPY --from=sieve/basebuild /httpreqr/httpreqr.64 /httpreqr
 
 COPY afl /afl
-RUN cd /afl && make afl-fuzz
+# base/afl in the build context may carry host-built binaries; rebuild inside
+# the image so afl-fuzz links against the image's own libc (Ubuntu 18.04).
+RUN cd /afl && make clean && make afl-fuzz
 ENV AFL_PATH=/afl
 
 COPY --chown=sv:sv helpers/ /helpers/
