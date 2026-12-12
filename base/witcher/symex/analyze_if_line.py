@@ -626,6 +626,18 @@ def _render_symbolic_session_file(
     helper_path = _resolve_session_render_helper_path()
     cmd, mode = _resolve_php_session_renderer_command(cfg, helper_path)
     if not cmd or not os.path.isfile(helper_path):
+        if logger is not None:
+            try:
+                logger.warning(
+                    "render_session_helper_missing",
+                    seq=int(seq),
+                    solution_index=int(solution_index),
+                    helper_path=helper_path,
+                    helper_exists=os.path.isfile(helper_path),
+                    command=list(cmd or []),
+                )
+            except Exception:
+                pass
         return "", ""
     payload = {
         "session_id": str(session_id or "").strip(),
@@ -727,6 +739,27 @@ def _prepare_solution_session(
     base_session_vars = capture.get("session_vars")
     if not isinstance(base_session_vars, (dict, list)):
         base_session_vars = {}
+    if logger is not None:
+        try:
+            if not capture:
+                logger.warning(
+                    "prepare_solution_session_capture_missing",
+                    seq=int(seq),
+                    external_seed_id=int(external_seed_id),
+                    solution_index=int(solution_index),
+                )
+            elif capture.get("session_status") != 2 or not base_session_vars:
+                # PHP_SESSION_ACTIVE is 2. Warn, then render an empty base session.
+                logger.warning(
+                    "prepare_solution_session_capture_no_active_session",
+                    seq=int(seq),
+                    external_seed_id=int(external_seed_id),
+                    solution_index=int(solution_index),
+                    session_status=capture.get("session_status"),
+                    session_var_count=len(base_session_vars) if isinstance(base_session_vars, (dict, list)) else 0,
+                )
+        except Exception:
+            pass
     merged_session = _merge_session_patch(base_session_vars, patch)
     if logger is not None:
         try:
