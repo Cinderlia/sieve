@@ -2,7 +2,12 @@
 
 from urllib.parse import parse_qsl
 
-from ..llm_gateway import build_goal_abstraction_prompt, parse_goal_response, run_text_llm_call
+from ..llm_gateway import (
+    build_goal_abstraction_prompt,
+    parse_goal_response,
+    parse_phase_outcome,
+    run_text_llm_call,
+)
 from ..models import BranchSliceContext, DBSearchRequest, DBSearchState, ExternalInputSnapshot, PhaseName, RoundTrace
 
 
@@ -129,6 +134,14 @@ def run_goal_abstraction_phase(request: DBSearchRequest, state: DBSearchState) -
         role="goal_abstraction",
     )
     state.goal = parse_goal_response(response_text)
+    # DS4: the merged goal round may already carry a few read-only structure
+    # queries; keep them so the schema phase does not spend another LLM call.
+    schema_outcome = parse_phase_outcome(response_text, phase=PhaseName.SCHEMA_DISCOVERY)
+    plans = [plan for plan in (schema_outcome.query_plans or []) if str(getattr(plan, "sql", "") or "").strip()]
+    if plans:
+        state.pending_schema_plans = plans[:5]
+        state.pending_schema_findings = [str(x) for x in (schema_outcome.findings or []) if str(x).strip()]
+        state.pending_schema_from_goal = True
     state.round_traces.append(
         RoundTrace(
             phase=PhaseName.GOAL_ABSTRACTION,

@@ -174,6 +174,13 @@ class DBSearchState:
     finalize_context_payloads: List[FilteredQueryPayload] = field(default_factory=list)
     final_output: Dict[str, Any] = field(default_factory=dict)
     sql_log_paths: List[str] = field(default_factory=list)
+    # DS1/DS5: normalized keys of SQL statements already executed in this run.
+    executed_sql_keys: List[str] = field(default_factory=list)
+    # DS4: read-only structure queries emitted by the merged goal round; the
+    # schema phase consumes them instead of spending another LLM call.
+    pending_schema_plans: List[DBQueryPlan] = field(default_factory=list)
+    pending_schema_findings: List[str] = field(default_factory=list)
+    pending_schema_from_goal: bool = False
     todo_notes: List[str] = field(default_factory=list)
     fatal_error: str = ""
     fatal_error_detail: Dict[str, Any] = field(default_factory=dict)

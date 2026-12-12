@@ -362,8 +362,67 @@ def _fallback_filtered_payload(overall_goal: str, phase_goal: str, executions) -
     )
 
 
-def run_llm_memory_filter(overall_goal: str, phase_goal: str, payloads, state: DBSearchState) -> FilteredQueryPayload:
+def _collect_payload_pairs(payloads) -> list:
+    pairs = []
+    for payload in payloads or []:
+        if not isinstance(payload, FilteredQueryPayload):
+            continue
+        for pair in (payload.query_result_pairs or []):
+            if isinstance(pair, dict):
+                pairs.append(dict(pair))
+    return pairs
+
+
+def _local_finalize_payload(overall_goal: str, phase_goal: str, pairs, *, max_pairs: int = 10, row_limit: int = 10) -> FilteredQueryPayload:
+    """Build a finalize payload locally without calling the filter LLM (DS2)."""
+    out = []
+    for pair in pairs or []:
+        result = dict(pair.get("result") or {}) if isinstance(pair.get("result"), dict) else {}
+        rows = result.get("rows")
+        if isinstance(rows, list) and len(rows) > int(row_limit):
+            result["row_count_original"] = len(rows)
+            result["rows"] = list(rows[: int(row_limit)])
+            result["rows_truncated_locally"] = True
+        out.append({"sql": str(pair.get("sql") or ""), "result": result})
+        if len(out) >= int(max_pairs):
+            break
+    return FilteredQueryPayload(
+        phase="finalize_context",
+        overall_goal=overall_goal,
+        goal=phase_goal,
+        query_result_pairs=out,
+    )
+
+
+def run_llm_memory_filter(overall_goal: str, phase_goal: str, payloads, state: DBSearchState, runtime_cfg=None) -> FilteredQueryPayload:
     """Re-filter previously compressed payloads for finalize-stage prompting."""
+    direct_max = int(getattr(runtime_cfg, "filter_direct_max_pairs", 6) or 0) if runtime_cfg is not None else 6
+    llm_min_chars = int(getattr(runtime_cfg, "filter_llm_min_chars", 12000) or 0) if runtime_cfg is not None else 12000
+    pairs = _collect_payload_pairs(payloads)
+    if len(pairs) <= direct_max:
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="events",
+            payload={
+                "kind": "filter_direct_send",
+                "pair_count": len(pairs),
+                "direct_max_pairs": int(direct_max),
+            },
+        )
+        return _local_finalize_payload(overall_goal, phase_goal, pairs)
+    local_blob = json.dumps(pairs[:10], ensure_ascii=False)
+    if len(local_blob) <= llm_min_chars:
+        append_jsonl_event(
+            run_dir=state.run_dir,
+            stream="events",
+            payload={
+                "kind": "filter_local_truncate",
+                "pair_count": len(pairs),
+                "payload_chars": len(local_blob),
+                "llm_min_chars": int(llm_min_chars),
+            },
+        )
+        return _local_finalize_payload(overall_goal, phase_goal, pairs)
     prompt_text = build_memory_filter_prompt(overall_goal, phase_goal, payloads, state)
     try:
         response_text = _run_filter_llm(prompt_text, state=state, role="history_filter", round_index=int(state.finalize_rounds or 0))

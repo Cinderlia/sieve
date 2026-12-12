@@ -91,6 +91,28 @@ def is_undo_query(sql: str) -> bool:
     return not is_dangerous_sql(sql)
 
 
+_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+
+
+def normalize_sql_key(sql: str) -> str:
+    """Normalize one SQL statement for duplicate detection (DS1/DS5).
+
+    Comments and whitespace do not matter, string/number literals are
+    collapsed to placeholders, and everything is lower-cased, so two queries
+    that only differ in literal values share the same key.
+    """
+    text = str(sql or "").strip()
+    if not text:
+        return ""
+    text = _SQL_BLOCK_COMMENT_RE.sub(" ", text)
+    text = _SQL_LINE_COMMENT_RE.sub(" ", text)
+    text = _SQL_STRING_RE.sub("?", text)
+    text = _SQL_DQUOTE_RE.sub("?", text)
+    text = _NUMBER_RE.sub("?", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip().rstrip(";").strip().lower()
+
+
 def split_sql_statements(sql: str) -> List[str]:
     """Split on semicolons outside string literals; empty statements dropped."""
     out = []

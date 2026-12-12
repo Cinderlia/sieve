@@ -5,30 +5,54 @@ from ..executor import execute_query_plan, find_fatal_db_execution
 from ..debug_log import append_jsonl_event, append_runtime_debug_log
 from ..filtering import append_filtered_payload, truncate_execution_pairs
 from ..llm_gateway import build_phase_prompt, parse_phase_outcome, run_text_llm_call
-from ..models import DBSearchState, FilteredQueryPayload, PhaseName, RoundTrace
+from ..models import DBSearchState, FilteredQueryPayload, PhaseName, PhaseOutcome, RoundTrace
+from ..sql_guard import normalize_sql_key
 
 
 def run_schema_discovery_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState) -> DBSearchState:
-    """Run up to five schema-discovery rounds without fallback."""
+    """Run up to schema_round_limit schema-discovery rounds without fallback."""
+    idle_rounds = 0
     while state.schema_rounds < int(runtime_cfg.schema_round_limit) and not state.schema_identified:
         round_index = int(state.schema_rounds) + 1
         append_runtime_debug_log(
             run_dir=state.run_dir,
             message="schema round %02d start" % int(round_index),
         )
-        prompt_text = build_phase_prompt(PhaseName.SCHEMA_DISCOVERY, state)
-        append_runtime_debug_log(
-            run_dir=state.run_dir,
-            message="schema round %02d prompt built" % int(round_index),
-        )
-        response_text = run_text_llm_call(
-            prompt_text,
-            run_dir=state.run_dir,
-            phase=PhaseName.SCHEMA_DISCOVERY,
-            round_index=round_index,
-            role="phase_planner",
-        )
-        outcome = parse_phase_outcome(response_text, phase=PhaseName.SCHEMA_DISCOVERY)
+        # DS4: the goal round may already have produced first-round plans.
+        if state.pending_schema_plans and int(round_index) == 1:
+            prompt_text = ""
+            response_text = ""
+            outcome = PhaseOutcome(
+                phase=PhaseName.SCHEMA_DISCOVERY,
+                query_plans=list(state.pending_schema_plans),
+                findings=list(state.pending_schema_findings or []),
+                rationale="reused_goal_round_queries",
+            )
+            state.pending_schema_plans = []
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "schema_round1_reused_goal_plans",
+                    "phase": PhaseName.SCHEMA_DISCOVERY,
+                    "round_index": int(round_index),
+                    "plan_count": len(outcome.query_plans),
+                },
+            )
+        else:
+            prompt_text = build_phase_prompt(PhaseName.SCHEMA_DISCOVERY, state)
+            append_runtime_debug_log(
+                run_dir=state.run_dir,
+                message="schema round %02d prompt built" % int(round_index),
+            )
+            response_text = run_text_llm_call(
+                prompt_text,
+                run_dir=state.run_dir,
+                phase=PhaseName.SCHEMA_DISCOVERY,
+                round_index=round_index,
+                role="phase_planner",
+            )
+            outcome = parse_phase_outcome(response_text, phase=PhaseName.SCHEMA_DISCOVERY)
         append_runtime_debug_log(
             run_dir=state.run_dir,
             message="schema round %02d outcome parsed: queries=%d completed=%s" % (
@@ -38,13 +62,39 @@ def run_schema_discovery_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
             ),
         )
 
+        # DS1/DS5: never execute the same normalized SQL twice in one run.
+        executed_keys = set(str(key) for key in (state.executed_sql_keys or []) if str(key))
+        plans_to_run = []
+        duplicate_keys = []
+        for plan in outcome.query_plans or []:
+            key = normalize_sql_key(getattr(plan, "sql", ""))
+            if key and key in executed_keys:
+                duplicate_keys.append(key)
+                continue
+            plans_to_run.append(plan)
+        if duplicate_keys:
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "schema_cached_plan_skipped",
+                    "phase": PhaseName.SCHEMA_DISCOVERY,
+                    "round_index": int(round_index),
+                    "skipped_count": len(duplicate_keys),
+                    "sql_keys": duplicate_keys[:10],
+                },
+            )
+
         executions = []
         filtered_payloads = []
-        for plan in outcome.query_plans or []:
+        for plan in plans_to_run:
             if isinstance(getattr(plan, "metadata", None), dict):
                 plan.metadata["round_index"] = int(round_index)
             execution = execute_query_plan(plan, runtime_cfg, phase=PhaseName.SCHEMA_DISCOVERY, artifact_run_dir=state.run_dir)
             executions.append(execution)
+            key = normalize_sql_key(getattr(plan, "sql", ""))
+            if key and bool(getattr(execution, "allowed", False)) and key not in state.executed_sql_keys:
+                state.executed_sql_keys.append(key)
         fatal = find_fatal_db_execution(executions)
         if fatal:
             state.schema_rounds = round_index
@@ -106,19 +156,31 @@ def run_schema_discovery_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
         if outcome.completed:
             state.schema_identified = True
             break
-        if not outcome.query_plans:
+        if not executions:
+            # DS1: a round with no newly executed SQL cannot advance the state.
+            # Keep one retry for a chatty/unparseable response, then stop.
+            idle_rounds += 1
             append_jsonl_event(
                 run_dir=state.run_dir,
                 stream="events",
                 payload={
-                    "kind": "schema_empty_query_plans",
+                    "kind": "schema_no_progress",
                     "phase": PhaseName.SCHEMA_DISCOVERY,
                     "round_index": int(round_index),
-                    "completed": bool(outcome.completed),
+                    "empty_plans": bool(not outcome.query_plans),
+                    "duplicate_count": len(duplicate_keys),
+                    "idle_rounds": int(idle_rounds),
                     "rationale": str(outcome.rationale or "")[:500],
                 },
             )
+            if duplicate_keys and not plans_to_run:
+                # All proposed SQL was already executed: another round cannot
+                # add information, stop immediately.
+                break
+            if idle_rounds >= 2:
+                break
             continue
+        idle_rounds = 0
 
     if not state.schema_identified and int(state.schema_rounds) >= int(runtime_cfg.schema_round_limit):
         append_jsonl_event(

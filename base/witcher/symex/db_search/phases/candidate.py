@@ -6,6 +6,7 @@ from ..debug_log import append_jsonl_event, append_runtime_debug_log
 from ..filtering import append_filtered_payload, run_llm_memory_filter, truncate_execution_pairs
 from ..llm_gateway import build_phase_prompt, parse_phase_outcome, run_text_llm_call
 from ..models import DBSearchState, FilteredQueryPayload, PhaseName, RoundTrace
+from ..sql_guard import normalize_sql_key
 
 
 def _can_fallback_to_schema(runtime_cfg: DBSearchRuntimeConfig, state: DBSearchState) -> bool:
@@ -31,6 +32,7 @@ def run_candidate_lookup_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
             "schema_pair_count": len(state.schema_raw_pairs or []),
         },
     )
+    idle_rounds = 0
     while state.candidate_rounds < int(runtime_cfg.candidate_round_limit) and not state.candidate_found:
         round_index = int(state.candidate_rounds) + 1
         append_runtime_debug_log(
@@ -62,11 +64,35 @@ def run_candidate_lookup_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
 
         executions = []
         filtered_payloads = []
+        executed_keys = set(str(key) for key in (state.executed_sql_keys or []) if str(key))
+        plans_to_run = []
+        duplicate_keys = []
         for plan in outcome.query_plans or []:
+            key = normalize_sql_key(getattr(plan, "sql", ""))
+            if key and key in executed_keys:
+                duplicate_keys.append(key)
+                continue
+            plans_to_run.append(plan)
+        if duplicate_keys:
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "candidate_cached_plan_skipped",
+                    "phase": PhaseName.CANDIDATE_LOOKUP,
+                    "round_index": int(round_index),
+                    "skipped_count": len(duplicate_keys),
+                    "sql_keys": duplicate_keys[:10],
+                },
+            )
+        for plan in plans_to_run:
             if isinstance(getattr(plan, "metadata", None), dict):
                 plan.metadata["round_index"] = int(round_index)
             execution = execute_query_plan(plan, runtime_cfg, phase=PhaseName.CANDIDATE_LOOKUP, artifact_run_dir=state.run_dir)
             executions.append(execution)
+            key = normalize_sql_key(getattr(plan, "sql", ""))
+            if key and bool(getattr(execution, "allowed", False)) and key not in state.executed_sql_keys:
+                state.executed_sql_keys.append(key)
         fatal = find_fatal_db_execution(executions)
         if fatal:
             state.candidate_rounds = round_index
@@ -138,23 +164,32 @@ def run_candidate_lookup_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
         if outcome.completed:
             state.candidate_found = True
             break
-        if not outcome.query_plans:
+        if not executions:
+            # DS1: no newly executed SQL means this round did not advance.
+            idle_rounds += 1
             append_jsonl_event(
                 run_dir=state.run_dir,
                 stream="events",
                 payload={
-                    "kind": "candidate_empty_query_plans",
+                    "kind": "candidate_no_progress",
                     "phase": PhaseName.CANDIDATE_LOOKUP,
                     "round_index": int(round_index),
-                    "completed": bool(outcome.completed),
+                    "empty_plans": bool(not outcome.query_plans),
+                    "duplicate_count": len(duplicate_keys),
                     "abandon": bool(outcome.abandon),
+                    "idle_rounds": int(idle_rounds),
                     "rationale": str(outcome.rationale or "")[:500],
                 },
             )
             if outcome.abandon:
                 state.candidate_impossible = True
                 break
+            if duplicate_keys and not plans_to_run:
+                break
+            if idle_rounds >= 2:
+                break
             continue
+        idle_rounds = 0
 
     if not state.candidate_found and int(state.candidate_rounds) >= int(runtime_cfg.candidate_round_limit):
         append_jsonl_event(
@@ -192,6 +227,7 @@ def run_candidate_lookup_phase(runtime_cfg: DBSearchRuntimeConfig, state: DBSear
             state.goal.finalize_goal or state.goal.summary,
             source_payloads,
             state,
+            runtime_cfg,
         )
         payload.phase = PhaseName.FINALIZE
         payload.goal = state.goal.finalize_goal or state.goal.summary

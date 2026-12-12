@@ -18,11 +18,20 @@ class DBSearchRuntimeConfig:
     app_config: AppConfig
     db_config: DBQueryConfig
     goal_round_limit: int = 1
-    schema_round_limit: int = 5
-    candidate_round_limit: int = 10
-    finalize_round_limit: int = 5
+    schema_round_limit: int = 3
+    candidate_round_limit: int = 4
+    finalize_round_limit: int = 3
     candidate_schema_fallback_limit: int = 1
     db_search_timeout_sec: float = 300.0
+    # History filter thresholds (DS2).  Payloads with at most
+    # ``filter_direct_max_pairs`` pairs are sent to finalize as-is; larger ones
+    # are truncated locally until the serialized payload reaches
+    # ``filter_llm_min_chars``, and only then is the filter LLM called.
+    filter_direct_max_pairs: int = 6
+    filter_llm_min_chars: int = 12000
+    # Extra budget granted to a degraded finalize phase when an earlier phase
+    # hits the DB search budget (DS6).
+    budget_finalize_grace_sec: float = 60.0
 
     @property
     def max_seconds(self) -> float:
@@ -56,11 +65,14 @@ def load_db_search_runtime_config(config_path: Optional[str] = None) -> DBSearch
         app_config=app_cfg,
         db_config=db_cfg,
         goal_round_limit=_read_int(sec, "goal_round_limit", 1),
-        schema_round_limit=_read_int(sec, "schema_round_limit", 5),
-        candidate_round_limit=_read_int(sec, "candidate_round_limit", 10),
-        finalize_round_limit=_read_int(sec, "finalize_round_limit", 5),
+        schema_round_limit=_read_int(sec, "schema_round_limit", 3),
+        candidate_round_limit=_read_int(sec, "candidate_round_limit", 4),
+        finalize_round_limit=_read_int(sec, "finalize_round_limit", 3),
         candidate_schema_fallback_limit=_read_int(sec, "candidate_schema_fallback_limit", 1),
         db_search_timeout_sec=_read_float(sec, "timeout_sec", _read_float(sec, "max_seconds", 300.0)),
+        filter_direct_max_pairs=_read_int(sec, "filter_direct_max_pairs", 6),
+        filter_llm_min_chars=_read_int(sec, "filter_llm_min_chars", 12000),
+        budget_finalize_grace_sec=_read_float(sec, "budget_finalize_grace_sec", 60.0),
     )
 
 

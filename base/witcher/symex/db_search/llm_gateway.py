@@ -422,6 +422,7 @@ def build_goal_abstraction_prompt(request: DBSearchRequest, state: DBSearchState
         for note in visible_notes:
             lines.append("- " + note)
     lines.append("")
+    lines.append("If the structure you need to inspect is already clear, you may also emit up to 5 read-only structure queries (DESCRIBE/SHOW COLUMNS/SHOW CREATE/EXPLAIN/information_schema) in the queries field; the second round will execute them directly instead of planning again. Leave queries empty if you are not sure yet.")
     lines.append("Please output the following JSON:")
     lines.append("{")
     lines.append('  "overall_goal": "Overall goal distilled from raw code conditions, external input clues, and database requirements. Must have reversing the target statement as its sole purpose, and must be specific enough to directly guide the subsequent three rounds.",')
@@ -433,6 +434,7 @@ def build_goal_abstraction_prompt(request: DBSearchRequest, state: DBSearchState
     lines.append('  "candidate_goal": "Which candidate records, value ranges, relationship paths, and failure reasons to continue exploring in the third round. Focus on discovering the actual current content of the database and its exploitable space.",')
     lines.append('  "finalize_goal": "Which database facts and solving clues are most critical before the fourth round output.",')
     lines.append('  "db_information_needs": ["Database information that needs to be queried in subsequent rounds."],')
+    lines.append('  "queries": [{"sql": "DESCRIBE users;", "purpose": "optional first-round structure probe", "allow_write": false}],')
     lines.append('  "db_mutation_targets": ["If database writes may eventually be needed, describe the types of database items to be modified."],')
     lines.append('  "code_seen_tables": ["Table names directly seen in the code. Only fill in tables that actually appear in the code."],')
     lines.append('  "code_seen_columns": ["Column names directly seen in the code. Only fill in columns that actually appear in the code."],')

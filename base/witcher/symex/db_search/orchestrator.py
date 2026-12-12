@@ -144,12 +144,59 @@ def run_db_search_pipeline(request: DBSearchRequest, *, config_path: str = "") -
         )
         return state
     except DBBudgetExceeded as ex:
+        phase_now = str(getattr(state, "current_phase", "") or "")
+        grace_seconds = float(getattr(runtime_cfg, "budget_finalize_grace_sec", 0.0) or 0.0)
+        can_degrade = (
+            phase_now in (PhaseName.GOAL_ABSTRACTION, PhaseName.SCHEMA_DISCOVERY, PhaseName.CANDIDATE_LOOKUP)
+            and bool(str(getattr(getattr(state, "goal", None), "summary", "") or "").strip())
+            and not bool(getattr(state, "output_ready", False))
+            and grace_seconds > 0
+            and not interrupted["flag"]
+        )
         detail = {
             "kind": "db_search_budget_exceeded",
-            "phase": str(getattr(state, "current_phase", "") or ""),
+            "phase": phase_now,
             "stage": str(ex.stage),
             "budget_seconds": float(ex.budget_seconds),
         }
+        if can_degrade:
+            append_jsonl_event(
+                run_dir=state.run_dir,
+                stream="events",
+                payload={
+                    "kind": "budget_degraded_to_finalize",
+                    "exceeded_phase": phase_now,
+                    "stage": str(ex.stage),
+                    "grace_seconds": grace_seconds,
+                },
+            )
+            append_runtime_debug_log(
+                run_dir=state.run_dir,
+                message="budget exceeded in %s; degrading to finalize with %.1fs grace" % (phase_now, grace_seconds),
+            )
+            try:
+                set_budget(grace_seconds)
+                state.current_phase = PhaseName.FINALIZE
+                ensure_budget("finalize_degraded")
+                state = run_finalize_phase(runtime_cfg, state)
+                state.fatal_error = ""
+                state.fatal_error_detail = {}
+                state.final_output = dict(state.final_output or {})
+                append_jsonl_event(
+                    run_dir=state.run_dir,
+                    stream="events",
+                    payload={
+                        "kind": "pipeline_finished",
+                        "current_phase": str(state.current_phase or ""),
+                        "degraded_from_budget": True,
+                        "exceeded_phase": phase_now,
+                        "output_ready": bool(state.output_ready),
+                    },
+                )
+                return state
+            except DBBudgetExceeded as ex2:
+                detail["stage"] = str(ex2.stage)
+                detail["degraded_finalize_also_exceeded"] = True
         state.fatal_error = "db_search_budget_exceeded"
         state.fatal_error_detail = detail
         state.final_output = {"error": state.fatal_error, "fatal_error_detail": detail}
