@@ -201,7 +201,9 @@ _WITCHER_FILE_UPLOAD_MARKER = "__WITCHER_FILE_PAYLOAD__"
 _WITCHER_FILE_UPLOAD_FIELD = "__WITCHER_FILE_PAYLOADS__"
 _WITCHER_FILE_PATH_PREFIX = "__WITCHER_FILE_PATH__:"
 _WITCHER_FILE_PATH_FIELD = "__WITCHER_FILE_PATH_PAYLOADS__"
+_WITCHER_MULTIPART_UPLOADS_FIELD = "__WITCHER_MULTIPART_UPLOADS__"
 _WITCHER_FILE_TMP_DIR = "/tmp/symex_files"
+_WITCHER_MULTIPART_MAX_BODY = 120 * 1024
 
 
 def _safe_file_name(name: Any, *, default: str = "payload.bin") -> str:
@@ -1808,6 +1810,9 @@ def _materialize_solution_file_payloads(
         created_paths.append(out_path)
         return out_path
 
+    multipart_uploads: Dict[str, Dict[str, str]] = {}
+    sol2.pop(_WITCHER_MULTIPART_UPLOADS_FIELD, None)
+
     for block_name in ("POST", "GET", "COOKIE", "ENV", "SESSION"):
         block = sol2.get(block_name)
         if not isinstance(block, dict):
@@ -1818,8 +1823,34 @@ def _materialize_solution_file_payloads(
                 continue
             if str(value or "") == _WITCHER_FILE_UPLOAD_MARKER and key_s in file_uploads:
                 desc = file_uploads.get(key_s) or {}
-                file_path = _write_materialized_file(desc)
-                block[key] = file_path
+                multipart_ok = False
+                if block_name == "POST":
+                    try:
+                        raw_payload = base64.b64decode(
+                            str(desc.get("content_base64") or "").encode("ascii"), validate=False
+                        )
+                        multipart_ok = (
+                            b"\x00" not in raw_payload
+                            and len(raw_payload) <= _WITCHER_MULTIPART_MAX_BODY
+                        )
+                    except Exception:
+                        multipart_ok = False
+                if multipart_ok:
+                    multipart_uploads[key_s] = desc
+                    block.pop(key, None)
+                    if logger is not None:
+                        try:
+                            logger.info(
+                                "symbolic_file_multipart_upload",
+                                seq=int(seq),
+                                solution_index=int(solution_index),
+                                field=key_s,
+                            )
+                        except Exception:
+                            pass
+                else:
+                    file_path = _write_materialized_file(desc)
+                    block[key] = file_path
             elif isinstance(value, str) and value.startswith(_WITCHER_FILE_PATH_PREFIX):
                 payload_key = value[len(_WITCHER_FILE_PATH_PREFIX):].strip()
                 if not payload_key:
@@ -1831,6 +1862,8 @@ def _materialize_solution_file_payloads(
                 block[key] = file_path
         sol2[block_name] = block
 
+    if multipart_uploads:
+        sol2[_WITCHER_MULTIPART_UPLOADS_FIELD] = multipart_uploads
     sol2.pop(_WITCHER_FILE_UPLOAD_FIELD, None)
     sol2.pop(_WITCHER_FILE_PATH_FIELD, None)
     return sol2, created_paths
@@ -1864,6 +1897,85 @@ def _split_afl_seed_request_bytes(data: Optional[bytes]) -> Optional[Tuple[str, 
         parts[1].decode("utf-8", errors="replace"),
         parts[2].decode("utf-8", errors="replace"),
     )
+
+
+def _multipart_uploads_from_solution(solution: dict) -> Dict[str, Dict[str, str]]:
+    if not isinstance(solution, dict):
+        return {}
+    raw = None
+    for key, value in solution.items():
+        if isinstance(key, str) and key.strip().upper() == _WITCHER_MULTIPART_UPLOADS_FIELD.upper():
+            raw = value
+            break
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Dict[str, str]] = {}
+    for field_name, desc in raw.items():
+        field_s = str(field_name or "").strip()
+        if not field_s or not isinstance(desc, dict):
+            continue
+        content_b64 = str(desc.get("content_base64") or "").strip()
+        if not content_b64:
+            continue
+        out[field_s] = {
+            "filename": _safe_file_name(desc.get("filename"), default="payload.bin"),
+            "content_type": str(desc.get("content_type") or "application/octet-stream").strip()
+            or "application/octet-stream",
+            "content_base64": content_b64,
+        }
+    return out
+
+
+def _multipart_quote_name(value: str) -> str:
+    s = str(value or "")
+    s = s.replace("\\", "\\\\").replace('"', "%22")
+    s = s.replace("\r", "").replace("\n", "")
+    return s or "field"
+
+
+def _build_multipart_post_body(post_text: str, uploads: Dict[str, Dict[str, str]]) -> Optional[bytes]:
+    if not uploads:
+        return None
+    boundary = "----WCFormBoundary" + ("%016x" % random.getrandbits(64))
+    chunks: List[bytes] = []
+    seen: Set[str] = set()
+    for key, value in _split_named_pairs_text(str(post_text or ""), cookie_mode=False):
+        key_s = str(key or "").strip()
+        if not key_s or key_s in uploads or key_s in seen:
+            continue
+        seen.add(key_s)
+        text = "" if value is None else str(value)
+        chunk = (
+            "--%s\r\n" % boundary
+            + 'Content-Disposition: form-data; name="%s"\r\n\r\n' % _multipart_quote_name(key_s)
+        ).encode("utf-8", errors="replace") + text.encode("utf-8", errors="replace") + b"\r\n"
+        chunks.append(chunk)
+    for field_name, desc in uploads.items():
+        field_s = str(field_name or "").strip()
+        if not field_s or field_s in seen:
+            continue
+        seen.add(field_s)
+        try:
+            raw = base64.b64decode(str(desc.get("content_base64") or "").encode("ascii"), validate=False)
+        except Exception:
+            return None
+        if b"\x00" in raw:
+            return None
+        filename = _multipart_quote_name(_safe_file_name(desc.get("filename"), default="payload.bin"))
+        content_type = str(desc.get("content_type") or "application/octet-stream").strip() or "application/octet-stream"
+        content_type = content_type.replace("\r", "").replace("\n", "")
+        head = (
+            "--%s\r\n" % boundary
+            + 'Content-Disposition: form-data; name="%s"; filename="%s"\r\n'
+            % (_multipart_quote_name(field_s), filename)
+            + "Content-Type: %s\r\n\r\n" % content_type
+        ).encode("utf-8", errors="replace")
+        chunks.append(head + raw + b"\r\n")
+    chunks.append(("--%s--\r\n" % boundary).encode("ascii"))
+    body = b"".join(chunks)
+    if len(body) > _WITCHER_MULTIPART_MAX_BODY:
+        return None
+    return body
 
 
 def _solution_to_afl_seed_bytes(
@@ -1949,9 +2061,24 @@ def _solution_to_afl_seed_bytes(
         cid = str(sess_id).strip()
         if cid:
             cookie = _inject_cookie_value(str(cookie or ""), sess_cookie_name, cid)
-    if not cookie and not get_value and not post_value:
+    uploads = _multipart_uploads_from_solution(norm)
+    post_bytes: Optional[bytes] = None
+    if uploads:
+        method_value = _effective_request_field(norm, "METHOD", defaults=defaults, cookie_mode=False)
+        if str(method_value or "").strip().upper() == "POST":
+            post_bytes = _build_multipart_post_body(str(post_value or ""), uploads)
+        if post_bytes is None:
+            return None
+    if not cookie and not get_value and not post_value and post_bytes is None:
         return None
-    data = (cookie + "\x00" + get_value + "\x00" + post_value + "\x00").encode("utf-8", errors="replace")
+    data = (
+        str(cookie or "").encode("utf-8", errors="replace")
+        + b"\x00"
+        + str(get_value or "").encode("utf-8", errors="replace")
+        + b"\x00"
+        + (post_bytes if post_bytes is not None else str(post_value or "").encode("utf-8", errors="replace"))
+        + b"\x00"
+    )
     return data if data else None
 
 

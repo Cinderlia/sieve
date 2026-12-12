@@ -304,6 +304,49 @@ void prefork_cgi_setup(){
     }
     witcher_print_op = getenv("WITCHER_PRINT_OP");
 }
+/*
+ * Detect a raw multipart/form-data body on the post slot of a seed.
+ * Returns 1 and fills boundary when the body starts with "--<boundary>"
+ * followed by at least one part header before the first blank line.
+ */
+static int wc_is_multipart_body(const char *body, char *boundary, size_t boundary_sz) {
+    const char *line_end;
+    const char *header_span;
+    size_t line_len;
+    size_t blen;
+
+    if (!body || !boundary || boundary_sz < 3) {
+        return 0;
+    }
+    if (body[0] != '-' || body[1] != '-') {
+        return 0;
+    }
+    line_end = strchr(body, '\n');
+    if (!line_end) {
+        return 0;
+    }
+    line_len = (size_t)(line_end - body);
+    if (line_len > 0 && body[line_len - 1] == '\r') {
+        line_len--;
+    }
+    if (line_len <= 2) {
+        return 0;
+    }
+    blen = line_len - 2;
+    if (blen >= boundary_sz) {
+        return 0;
+    }
+    memcpy(boundary, body + 2, blen);
+    boundary[blen] = '\0';
+
+    header_span = line_end + 1;
+    if (!strstr(header_span, "Content-Disposition:") ||
+        !strstr(header_span, "form-data")) {
+        return 0;
+    }
+    return 1;
+}
+
 void setup_cgi_env(){
 
     // strict is set for the modified /bin/dash
@@ -398,13 +441,27 @@ void setup_cgi_env(){
 
         }else if(rc == num_env_vars){
             char *json = getenv("DO_JSON");
+            char multipart_boundary[256];
+            int is_multipart = 0;
             if (json){
                 saved_ptr = format_to_json(saved_ptr);
                 debug_print(("\e[32m\tDONE JSON=%s\e[0m\n", saved_ptr));
             }
 
-            real_content_length = write(pipefds[1], saved_ptr, strlen(saved_ptr));
-            write(pipefds[1], "\n", 1);
+            is_multipart = wc_is_multipart_body(saved_ptr, multipart_boundary, sizeof(multipart_boundary));
+            if (is_multipart) {
+                char multipart_type[512];
+                snprintf(multipart_type, sizeof(multipart_type),
+                         "multipart/form-data; boundary=%s", multipart_boundary);
+                setenv("CONTENT_TYPE", multipart_type, 1);
+                real_content_length = (int)strlen(saved_ptr);
+                (void)write(pipefds[1], saved_ptr, (size_t)real_content_length);
+                debug_print(("[Witcher] multipart post %d bytes boundary=%s\n",
+                             real_content_length, multipart_boundary));
+            } else {
+                real_content_length = write(pipefds[1], saved_ptr, strlen(saved_ptr));
+                write(pipefds[1], "\n", 1);
+            }
 
             //debug_print(("\tReading from %d and writing %d bytes to %d \n", real_content_length, pipefds[0], pipefds[1]));
             //debug_print(("\t%-15s = \033[33m%s\033[0m \n", "POST", saved_ptr));
