@@ -16,7 +16,7 @@ COPY repo /phpsrc
 COPY witcher-php-install/php-8.4-witcher.patch /phpsrc/witcher.patch
 COPY witcher-php-install/zend_witcher_trace.c witcher-php-install/zend_witcher_trace.h /phpsrc/Zend/
 
-RUN apt-get update && apt-get install -y apache2 apache2-dev libsqlite3-dev libonig-dev libzip-dev libsodium-dev libfreetype6-dev libjpeg-dev
+RUN apt-get update && apt-get install -y apache2 apache2-dev libsqlite3-dev libonig-dev libzip-dev libsodium-dev libssl-dev libfreetype6-dev libjpeg-dev
 
 RUN cd /tmp && \
     wget https://github.com/skvadrik/re2c/releases/download/2.2/re2c-2.2.tar.xz && \
