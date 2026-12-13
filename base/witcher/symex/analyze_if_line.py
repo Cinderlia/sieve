@@ -2344,6 +2344,7 @@ def _write_external_seeds_from_solutions(
     base_seed_bytes = _read_current_seed_bytes()
     seed_records: List[Dict[str, object]] = []
     wrote: List[str] = []
+    seen_external_seed_keys: Dict[tuple, int] = {}
     for i, sol in enumerate(solutions or []):
         original_solution_snapshot = copy.deepcopy(sol) if isinstance(sol, dict) else {}
         if logger is not None:
@@ -2449,6 +2450,33 @@ def _write_external_seeds_from_solutions(
                 )
             except Exception:
                 pass
+        env_key = tuple(sorted((str(k), "" if v is None else str(v)) for k, v in (env_change_map or {}).items()))
+        dedupe_key = (bytes(data or b""), env_key)
+        if data and dedupe_key in seen_external_seed_keys:
+            if logger is not None:
+                try:
+                    logger.info(
+                        "external_seed_duplicate_skipped",
+                        seq=int(seq),
+                        solution_index=int(i),
+                        external_seed_id=int(sid),
+                        first_solution_index=int(seen_external_seed_keys[dedupe_key]),
+                        request_bytes_len=len(data),
+                        has_env_change=bool(env_key),
+                    )
+                except Exception:
+                    pass
+            try:
+                if sess_file_path and os.path.exists(sess_file_path):
+                    os.remove(sess_file_path)
+                for file_path in created_file_paths:
+                    if file_path and os.path.exists(file_path):
+                        os.remove(file_path)
+            except Exception:
+                pass
+            continue
+        if data:
+            seen_external_seed_keys[dedupe_key] = int(i)
         if not data:
             if logger is not None:
                 try:

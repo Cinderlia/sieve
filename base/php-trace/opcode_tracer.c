@@ -10,6 +10,7 @@
 #include "zend_vm.h"
 #include "zend_vm_opcodes.h"
 #include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,172 @@
 
 static FILE *trace_fp = NULL;
 static char only_prefix[PATH_MAX] = {0};
+
+/* --- runtime value capture (WC_TRACE_VALUES) --- */
+static int cv_enabled = 0;
+static int cv_sql_max = 400;
+static int cv_arg_max = 120;
+static int cv_out_max = 200;
+static void (*cv_prev_execute_ex)(zend_execute_data *) = NULL;
+static void (*cv_prev_execute_internal)(zend_execute_data *, zval *) = NULL;
+
+static void cv_escape(const char *s, size_t len, char *out, size_t n)
+{
+    size_t i, u = 0;
+    for (i = 0; i < len && u + 2 < n; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '"' || c == '\\') { out[u++] = '\\'; out[u++] = (char) c; }
+        else if (c == '\n' || c == '\r' || c == '\t') { out[u++] = ' '; }
+        else if (c < 0x20 || c == 0x7f) { out[u++] = '.'; }
+        else { out[u++] = (char) c; }
+    }
+    out[u] = '\0';
+}
+
+static void cv_render(zval *zv, char *out, size_t n, int max_value)
+{
+    if (!zv) { snprintf(out, n, "null"); return; }
+    switch (Z_TYPE_P(zv)) {
+    case IS_STRING: {
+        char esc[2048];
+        size_t len = Z_STRLEN_P(zv);
+        size_t take = len < (size_t) max_value ? len : (size_t) max_value;
+        cv_escape(Z_STRVAL_P(zv), take, esc, sizeof(esc));
+        snprintf(out, n, "\"%s\"%s", esc, take < len ? "..." : "");
+        break;
+    }
+    case IS_LONG: snprintf(out, n, "%ld", (long) Z_LVAL_P(zv)); break;
+    case IS_DOUBLE: snprintf(out, n, "%.6g", (double) Z_DVAL_P(zv)); break;
+    case IS_TRUE: snprintf(out, n, "true"); break;
+    case IS_FALSE: snprintf(out, n, "false"); break;
+    case IS_NULL: snprintf(out, n, "null"); break;
+    case IS_ARRAY: snprintf(out, n, "array(%d)", zend_hash_num_elements(Z_ARRVAL_P(zv))); break;
+    case IS_OBJECT: {
+        zend_class_entry *ce = Z_OBJCE_P(zv);
+        snprintf(out, n, "object(%s)", ce ? ZSTR_VAL(ce->name) : "?");
+        break;
+    }
+    default: snprintf(out, n, "type(%d)", Z_TYPE_P(zv)); break;
+    }
+}
+
+static int cv_site(zend_execute_data *callee, char *out, size_t n)
+{
+    zend_execute_data *prev = callee ? callee->prev_execute_data : NULL;
+    if (prev && prev->func && ZEND_USER_CODE(prev->func->type) && prev->opline) {
+        snprintf(out, n, "%s:%d", ZSTR_VAL(prev->func->op_array.filename), (int) prev->opline->lineno);
+        return 1;
+    }
+    return 0;
+}
+
+static int cv_wanted_internal(const char *fn, const char *cls)
+{
+    static const char *wl[] = {
+        "mysqli_query", "mysql_query", "pg_query", "pg_query_params",
+        "mysqli_prepare", "mysqli_stmt_execute", "file_put_contents",
+        "printf", "vprintf", "print_r", "var_dump",
+        "htmlspecialchars", "htmlspecialchars_decode", "esc_html", "esc_attr",
+        NULL
+    };
+    int i;
+    if (!fn) return 0;
+    if (cls && (strcmp(cls, "PDO") == 0 || strcmp(cls, "mysqli") == 0 ||
+                strcmp(cls, "mysqli_stmt") == 0) &&
+        (strcmp(fn, "query") == 0 || strcmp(fn, "prepare") == 0 ||
+         strcmp(fn, "exec") == 0 || strcmp(fn, "execute") == 0)) {
+        return 1;
+    }
+    for (i = 0; wl[i]; i++) {
+        if (strcmp(fn, wl[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int cv_is_sql_call(const char *fn, const char *cls)
+{
+    if (!fn) return 0;
+    if (strcmp(fn, "mysqli_query") == 0 || strcmp(fn, "mysql_query") == 0 ||
+        strcmp(fn, "pg_query") == 0 || strcmp(fn, "pg_query_params") == 0 ||
+        strcmp(fn, "mysqli_prepare") == 0 || strcmp(fn, "mysqli_stmt_execute") == 0) {
+        return 1;
+    }
+    if (cls && (strcmp(cls, "PDO") == 0 || strcmp(cls, "mysqli") == 0 ||
+                strcmp(cls, "mysqli_stmt") == 0)) {
+        return 1;
+    }
+    return 0;
+}
+
+static void cv_emit(zend_execute_data *frame, const char *fn, const char *cls, int is_ret, zval *ret)
+{
+    char site[PATH_MAX + 32];
+    char buf[8192];
+    size_t pos = 0;
+    uint32_t argc, i;
+    int max_value = cv_is_sql_call(fn, cls) ? cv_sql_max : cv_arg_max;
+
+    if (!trace_fp || !cv_enabled || !fn) return;
+    if (!cv_site(frame, site, sizeof(site))) return;
+    pos += snprintf(buf + pos, sizeof(buf) - pos, "%s | callval=%s%s",
+                    site, is_ret ? "ret:" : "call:", fn);
+    if (!is_ret) {
+        argc = ZEND_CALL_NUM_ARGS(frame);
+        for (i = 0; i < argc && i < 8; i++) {
+            zval *a = ZEND_CALL_ARG(frame, i + 1);
+            char r[1200];
+            cv_render(a, r, sizeof(r), max_value);
+            if (pos >= sizeof(buf) - 8) break;
+            pos += snprintf(buf + pos, sizeof(buf) - pos, " | arg%u=%s",
+                            (unsigned) (i + 1), r);
+        }
+    } else if (ret) {
+        char r[1200];
+        cv_render(ret, r, sizeof(r), max_value);
+        pos += snprintf(buf + pos, sizeof(buf) - pos, " | ret=%s", r);
+    }
+    fprintf(trace_fp, "%s\n", buf);
+}
+
+static void cv_execute_ex(zend_execute_data *execute_data)
+{
+    int is_user = execute_data && execute_data->func && ZEND_USER_CODE(execute_data->func->type);
+    const char *fn = (is_user && execute_data->func->common.function_name)
+        ? ZSTR_VAL(execute_data->func->common.function_name) : NULL;
+    if (cv_enabled && fn) cv_emit(execute_data, fn, NULL, 0, NULL);
+    if (cv_prev_execute_ex) cv_prev_execute_ex(execute_data);
+    else execute_ex(execute_data);
+    if (cv_enabled && fn && execute_data->return_value &&
+        Z_TYPE_P(execute_data->return_value) != IS_UNDEF) {
+        cv_emit(execute_data, fn, NULL, 1, execute_data->return_value);
+    }
+}
+
+static void cv_execute_internal(zend_execute_data *execute_data, zval *return_value)
+{
+    const char *fn = NULL, *cls = NULL;
+    int wanted = 0;
+    if (execute_data && execute_data->func) {
+        if (execute_data->func->common.function_name) {
+            fn = ZSTR_VAL(execute_data->func->common.function_name);
+        }
+        if (execute_data->func->common.scope) {
+            cls = ZSTR_VAL(execute_data->func->common.scope->name);
+        }
+        wanted = cv_wanted_internal(fn, cls);
+    }
+    if (cv_enabled && wanted) cv_emit(execute_data, fn, cls, 0, NULL);
+    if (cv_prev_execute_internal) {
+        cv_prev_execute_internal(execute_data, return_value);
+    } else if (execute_data && execute_data->func) {
+        execute_internal(execute_data, return_value);
+    }
+    if (cv_enabled && wanted && return_value &&
+        Z_TYPE_P(return_value) != IS_UNDEF) {
+        cv_emit(execute_data, fn, cls, 1, return_value);
+    }
+}
+/* --- end runtime value capture --- */
 
 static zend_always_inline bool opcode_tracer_is_jump_opcode(zend_uchar opcode)
 {
@@ -160,6 +327,21 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
             if (branch_buf[0]) fprintf(trace_fp, " | %s", branch_buf);
             if (target_idx >= 0) fprintf(trace_fp, " | bpc=%ld", target_idx);
             if (ternary_buf[0]) fprintf(trace_fp, " | %s", ternary_buf);
+            if (cv_enabled && (opline->opcode == ZEND_ECHO ||
+                               opline->opcode == ZEND_EXIT)) {
+                zval *cv_operand = NULL;
+                char cv_out[1200];
+                if (opline->op1_type == IS_CV || opline->op1_type == IS_TMP_VAR ||
+                    opline->op1_type == IS_VAR) {
+                    cv_operand = EX_VAR(opline->op1.var);
+                } else if (opline->op1_type == IS_CONST) {
+                    cv_operand = RT_CONSTANT(opline, opline->op1);
+                }
+                if (cv_operand) {
+                    cv_render(cv_operand, cv_out, sizeof(cv_out), cv_out_max);
+                    fprintf(trace_fp, " | out=%s", cv_out);
+                }
+            }
             fprintf(trace_fp, "\n");
         }
     }
@@ -175,6 +357,22 @@ PHP_MINIT_FUNCTION(opcode_tracer)
         if (trace_fp) {
             setbuf(trace_fp, NULL);
         }
+    }
+    {
+        const char *v = getenv("WC_TRACE_VALUES");
+        const char *m = getenv("WC_TRACE_VALUES_MAX");
+        const char *s = getenv("WC_TRACE_VALUES_SQL_MAX");
+        const char *o = getenv("WC_TRACE_VALUES_OUT_MAX");
+        cv_enabled = !(v && strcmp(v, "0") == 0);
+        if (m && atoi(m) > 0) cv_arg_max = atoi(m);
+        if (s && atoi(s) > 0) cv_sql_max = atoi(s);
+        if (o && atoi(o) > 0) cv_out_max = atoi(o);
+    }
+    if (cv_enabled && trace_fp) {
+        cv_prev_execute_ex = zend_execute_ex;
+        zend_execute_ex = cv_execute_ex;
+        cv_prev_execute_internal = zend_execute_internal;
+        zend_execute_internal = cv_execute_internal;
     }
     {
         char *p = getenv("OPCODE_TRACE_ONLY_PREFIX");
@@ -197,6 +395,14 @@ PHP_MINIT_FUNCTION(opcode_tracer)
 
 PHP_MSHUTDOWN_FUNCTION(opcode_tracer)
 {
+    if (cv_prev_execute_ex) {
+        zend_execute_ex = cv_prev_execute_ex;
+        cv_prev_execute_ex = NULL;
+    }
+    if (cv_prev_execute_internal) {
+        zend_execute_internal = cv_prev_execute_internal;
+        cv_prev_execute_internal = NULL;
+    }
     if (trace_fp) {
         fclose(trace_fp);
         trace_fp = NULL;

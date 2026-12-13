@@ -724,6 +724,12 @@ def generate_symbolic_execution_prompt(
     )
     rs = _load_result_set(result_set_or_path)
     analysis_obj = _load_analysis_obj(result_set_or_path)
+    run_dir_for_runtime = str((base_inputs or {}).get("__WITCHER_RUN_DIR__") or "").strip()
+    trace_path_for_runtime = (
+        os.path.join(run_dir_for_runtime, "input", "trace.log") if run_dir_for_runtime else ""
+    )
+    if not trace_path_for_runtime or not os.path.exists(trace_path_for_runtime):
+        trace_path_for_runtime = os.path.join(os.getcwd(), "input", "trace.log")
     if analysis_obj is not None:
         if input_seq is None:
             try:
@@ -1109,6 +1115,19 @@ def generate_symbolic_execution_prompt(
         if not code_s.strip():
             code_s = "<SOURCE_NOT_FOUND>"
         seq_s = str(seq) if seq is not None else "?"
+        runtime_comments: List[Tuple[int, str]] = []
+        if seq_i is not None and loc:
+            try:
+                from llm_utils.prompts.prompt_utils import _runtime_comments_for
+
+                _seq_group = trace_seq_to_group.get(int(seq_i))
+                for _c in _runtime_comments_for(
+                    trace_path_for_runtime, loc, int(seq_i),
+                    scope_root=scope_root, allowed_seqs=_seq_group,
+                ):
+                    runtime_comments.append((int(seq_i), _c))
+            except Exception:
+                runtime_comments = []
         branch_tag = ""
         if seq_i is not None:
             branch_tag = (seq_to_branch.get(int(seq_i)) or "").strip()
@@ -1127,11 +1146,13 @@ def generate_symbolic_execution_prompt(
             "seq_i": seq_i,
             "loc": loc,
             "loc_norm": _norm_loc_for_dedupe(loc),
-            "code_s": code_s
+            "code_s": code_s,
+            "runtime_comments": runtime_comments,
         })
 
     seen_keys = set()
     unique_items = []
+    runtime_by_key: Dict[Any, List[Tuple[int, str]]] = {}
     for item in sorted(context_items, key=lambda x: x["seq_i"] if x["seq_i"] is not None else float('inf')):
         loc_norm = item.get("loc_norm") or item["loc"]
         seq_i = item["seq_i"]
@@ -1143,9 +1164,13 @@ def generate_symbolic_execution_prompt(
             dedup_key = (loc_norm, ("record", int(record_idx)))
         else:
             dedup_key = (loc_norm, ("seq", seq_i))
+        item["_dedup_key"] = dedup_key
+        runtime_by_key.setdefault(dedup_key, []).extend(item.get("runtime_comments") or [])
         if dedup_key not in seen_keys:
             seen_keys.add(dedup_key)
             unique_items.append(item)
+    for item in unique_items:
+        item["runtime_comments"] = sorted(runtime_by_key.get(item.get("_dedup_key")) or [])
 
     # Fallback dedupe: for contiguous seqs on the same source line, keep the smallest seq.
     contiguous_dedup_items = []
@@ -1162,12 +1187,18 @@ def generate_symbolic_execution_prompt(
             and int(cur_seq) == int(prev_seq) + 1
             and (item.get("loc_norm") or "") == (prev.get("loc_norm") or "")
         ):
+            prev.setdefault("runtime_comments", [])
+            prev["runtime_comments"] = sorted(
+                list(prev.get("runtime_comments") or []) + list(item.get("runtime_comments") or [])
+            )
             continue
         contiguous_dedup_items.append(item)
 
     _append_prompt_stage_debug(base_inputs, "gsep_context_items_ready", raw_context_count=len(context_items), dedup_context_count=len(contiguous_dedup_items))
     for item in contiguous_dedup_items:
         lines.append(f"{item['seq_s']} | {item['loc']} | {item['code_s']}")
+        for _rseq, _cmt in item.get("runtime_comments") or []:
+            lines.append(f"{item['seq_s']} | {item['loc']} | {_cmt}")
     if sql_probe_block:
         lines.append("")
         lines.append(str(sql_probe_block).rstrip())

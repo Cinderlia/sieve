@@ -8,7 +8,7 @@ This module provides:
 """
 
 from string import Template
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 import json
 import os
 import re
@@ -101,6 +101,107 @@ def _source_line_cached(path: str, lineno) -> str:
     if i < 1 or i > len(lines):
         return ''
     return (lines[i - 1] or '').strip()
+
+
+# Runtime call values captured by the opcode tracer (WC_TRACE_VALUES) are
+# appended to trace lines as ` | callval=call:<fn> | arg1="..." ...` or
+# ` | callval=ret:<fn> | ret="..."`. A slice prompt shows them as English
+# comments attached to the source line they belong to.
+_RUNTIME_VALUES_CACHE: Dict[Tuple[str, int, int], Dict[str, List[Tuple[int, str]]]] = {}
+_RUNTIME_VALUES_CACHE_MAX = 16
+_RUNTIME_CALLVAL_RE = re.compile(
+    r'^(?P<path>.+?):(?P<line>\d+) \| callval=(?P<kind>call|ret):(?P<fn>[^|]+?)'
+    r'(?: \| (?P<rest>.*))?$'
+)
+
+
+def _runtime_values_by_loc(trace_path: str) -> Dict[str, List[Tuple[int, str]]]:
+    """Map `abs_path:line` to `(trace_seq, runtime_comment)` pairs.
+
+    Every execution of the line is kept in trace order, so a caller can attach
+    the values of the exact trace step it is rendering.  The trace seq is the
+    physical line number in trace.log, matching the seq used by the slicer.
+    """
+    if not trace_path:
+        return {}
+    try:
+        st = os.stat(trace_path)
+        key = (trace_path, int(st.st_mtime), int(st.st_size))
+    except Exception:
+        return {}
+    got = _RUNTIME_VALUES_CACHE.get(key)
+    if got is not None:
+        return got
+    out: Dict[str, List[Tuple[int, str]]] = {}
+    try:
+        with open(trace_path, 'r', encoding='utf-8', errors='replace') as f:
+            for seq, raw in enumerate(f, start=1):
+                m = _RUNTIME_CALLVAL_RE.match(raw.rstrip('\n'))
+                if not m:
+                    continue
+                path = os.path.normpath(m.group('path'))
+                loc = f"{path}:{int(m.group('line'))}"
+                kind = m.group('kind')
+                fn = (m.group('fn') or '').strip()
+                rest = (m.group('rest') or '').strip()
+                if kind == 'ret':
+                    comment = f"// runtime: {fn} -> {rest}" if rest else f"// runtime: {fn} -> ret"
+                else:
+                    args = [p.strip() for p in rest.split(' | ') if p.strip()] if rest else []
+                    comment = f"// runtime: {fn}({', '.join(args)})"
+                out.setdefault(loc, []).append((int(seq), comment))
+    except Exception:
+        return {}
+    if len(_RUNTIME_VALUES_CACHE) >= _RUNTIME_VALUES_CACHE_MAX:
+        _RUNTIME_VALUES_CACHE.clear()
+    _RUNTIME_VALUES_CACHE[key] = out
+    return out
+
+
+def _runtime_comments_for(trace_path: str, loc: str, seq: int, *,
+                          scope_root: str = '/app',
+                          allowed_seqs: Optional[Iterable[int]] = None) -> List[str]:
+    """Runtime comments recorded for `loc`.
+
+    When `allowed_seqs` is given (the seq group of the rendered trace record),
+    comments whose trace step falls in that group are returned.  Otherwise the
+    comment of exactly `seq` is preferred, with a fallback to every recorded
+    value of the line because the tracer writes callval on its own trace line.
+    """
+    if not trace_path or not loc:
+        return []
+    by_loc = _runtime_values_by_loc(trace_path)
+    try:
+        seq_i = int(seq)
+    except Exception:
+        seq_i = None
+    allow = None
+    if allowed_seqs is not None:
+        try:
+            allow = {int(x) for x in allowed_seqs}
+        except Exception:
+            allow = None
+    candidates = [loc]
+    if not os.path.isabs(loc):
+        candidates.append(os.path.join(scope_root, loc))
+    all_comments: List[str] = []
+    for cand in candidates:
+        items = by_loc.get(os.path.normpath(cand)) or []
+        if not items:
+            continue
+        if allow is not None:
+            matched = [c for s, c in items if int(s) in allow]
+        else:
+            matched = [c for s, c in items if seq_i is not None and int(s) == seq_i]
+        if matched:
+            return matched
+        if not all_comments:
+            all_comments = [c for _s, c in items]
+    if allow is None and all_comments:
+        # The callval line is emitted separately from the code line it belongs
+        # to, so the prompt seq rarely matches its trace seq exactly.
+        return all_comments
+    return []
 
 
 def _cap_slice_lines(lines, *, limit_tokens=SLICE_TOKEN_LIMIT):
@@ -1189,6 +1290,14 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
             ann = function_annotations(ctx, ref_fr)
     except Exception:
         ann = None
+    runtime_by_loc: Dict[str, List[str]] = {}
+    if isinstance(ctx, dict):
+        tp = (ctx.get('trace_path') or '').strip()
+        if tp:
+            try:
+                runtime_by_loc = _runtime_values_by_loc(tp)
+            except Exception:
+                runtime_by_loc = {}
     buckets = {'globals': [], 'caller_args': [], 'body': [], 'after': [], 'other': []}
     j = 0
     seen_loc = set()
@@ -1233,6 +1342,26 @@ def locs_to_seq_code_block(locs, ctx, *, prefer: str = 'forward'):
             j += 1
         bucket.append((int(seq), 1, j, f"{seq} {code}"))
         j += 1
+        loc_fs = f"{os.path.normpath(fs)}:{int(ln)}"
+        group_seqs: Set[int] = set()
+        try:
+            for g in groups_by_loc.get((norm_trace_path(p), int(ln))) or []:
+                if int(g.get('min', -1)) <= int(seq) <= int(g.get('max', -1)):
+                    group_seqs = {int(x) for x in (g.get('seqs') or [])}
+                    break
+        except Exception:
+            group_seqs = set()
+        for rseq, cmt in runtime_by_loc.get(loc_fs, []) or []:
+            try:
+                rseq_i = int(rseq)
+                if group_seqs and rseq_i not in group_seqs:
+                    continue
+                if not group_seqs and rseq_i != int(seq):
+                    continue
+            except Exception:
+                continue
+            bucket.append((int(seq), 1, j, f"{seq} {cmt}"))
+            j += 1
         if loc_key in ends:
             bucket.append((int(seq), 2, j, f"{seq} // FUNCTION_SCOPE_END"))
             j += 1
